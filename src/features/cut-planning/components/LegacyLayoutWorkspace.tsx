@@ -5,15 +5,20 @@ import { createId } from '@/lib/id';
 import { useState, useEffect, useMemo, use, useRef, useCallback } from 'react';
 import { useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { optimizeCutsBest, calculateStats } from '@/lib/cut-optimizer';
+import { useLayoutSave } from '../domain/useLayoutSave';
+import { useOptimizer } from '../domain/useOptimizer';
+import { countParts, checkInputs, restorePlan, savePlan, type SavedPlan } from '../domain/plan';
+import { format, layoutSvg } from '../domain/layout-svg';
+import { csvCell } from '@/lib/export-text';
+import { calculateStats } from '@/lib/cut-optimizer';
 import { toFraction } from '@/lib/fraction-utils';
-import { STOCK_PRESETS, MATERIALS, KERF_PRESETS, CUT_COLORS } from '@/lib/constants';
+import { stockMaterial, STOCK_PRESETS, MATERIALS, KERF_PRESETS } from '@/lib/constants';
 import { UnitToggle } from '@/components/ui/UnitToggle';
 import { inToMM, mmToIn } from '@/lib/unit-utils';
 import { dimensionsToLayout, dimensionsFromLayout, layoutDimension, layoutOverridesInUnits } from '../domain/units';
 import { useLocalStorage } from '@/hooks/useLocalStorage';
 import { LayoutDimensionInput } from './LayoutDimensionInput';
-import { jsPDF } from 'jspdf';
+
 import type {
   Stock as StockType,
   Cut as CutType,
@@ -25,7 +30,7 @@ import type {
 } from '@/types';
 import { useLayoutEditor } from '@/hooks/useLayoutEditor';
 import { useKeyboardShortcuts } from '@/hooks/useKeyboardShortcuts';
-import { buildPinnedPlacements, buildSheetAssignments, buildMergedSheet } from '@/lib/layout-utils';
+import { buildPinnedPlacements, buildSheetAssignments, buildMergedSheet, findConflicts, remapConstraints } from '@/lib/layout-utils';
 import { expandCutsWithKeys } from '@/lib/instance-key';
 import LayoutEditor from '@/components/canvas/LayoutEditor';
 import { SheetDxfPreview, type SheetPreviewData } from '@/components/step/SheetDxfPreview';
@@ -74,6 +79,8 @@ interface DBStepFile {
 }
 
 interface Project {
+  updatedAt: string;
+  planInches?: SavedPlan;
   id: string;
   name: string;
   description: string | null;
@@ -106,6 +113,8 @@ interface SheetExportPayload {
     x_mm: number;
     y_mm: number;
     rot: boolean;
+    w_mm: number;
+    h_mm: number;
     session_id: string;
   }>;
   rect_placements: Array<{
@@ -174,7 +183,7 @@ function buildVcarveReadme(projectName: string): string {
   return [
     `${projectName} - VCarve DXF Export`,
     '',
-    'These DXFs represent the current optimized sheet layout from Kerfuffle.',
+    'These DXFs represent the current optimized sheet layout from Kerf Your Enthusiasm.',
     'The files use VCarve-oriented layer names so you can map template toolpaths by layer.',
     '',
     'Current layer mapping:',
@@ -450,8 +459,8 @@ function CutRow({
   };
   const commitQty = () => {
     setEditingQty(false);
-    const v = parseInt(qtyDraft);
-    if (!isNaN(v) && v > 0 && v !== cut.qty) onChange({ ...cut, qty: v });
+    const v = Number(qtyDraft);
+    if (Number.isInteger(v) && v > 0 && v <= 2147483647 && v !== cut.qty) onChange({ ...cut, qty: v });
     else setQtyDraft(String(cut.qty));
   };
   const commitT = () => {
@@ -557,6 +566,7 @@ function CutRow({
           />
         ) : (
           <button
+            disabled={!!(cut.stepFileId || cut.stepSessionId)}
             onClick={() => { setEditingT(true); setTDraft(String(layoutDimension(cut.t, 'in', units))); }}
             title="Click to set thickness (0 = any)"
             className={`shrink-0 px-1 text-[11px] transition-colors ${
@@ -1011,11 +1021,12 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
   const router = useRouter();
   const [project, setProject] = useState<Project | null>(null);
   const [loading, setLoading] = useState(true);
-  const [saving, setSaving] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [exportError, setExportError] = useState('');
+  const { optimize, busy, cancel, error: optimizerError } = useOptimizer();
   const [exportingBundle, setExportingBundle] = useState(false);
   const [exportingSheetDxfs, setExportingSheetDxfs] = useState(false);
   const [exportingVcarveDxfs, setExportingVcarveDxfs] = useState(false);
-  const [isDirty, setIsDirty] = useState(false);
   const [stocks, setStocks] = useState<StockType[]>([]);
   const [cuts, setCuts] = useState<CutType[]>([]);
   const [stepFiles, setStepFiles] = useState<DBStepFile[]>([]);
@@ -1024,13 +1035,16 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
   const [groupMultipliers, setGroupMultipliers] = useState<Record<string, number>>({});
   const [units, setUnits] = useLocalStorage<UnitSystem>('kerf-parts-display-unit', 'mm');
   const [showAdv, setShowAdv] = useState(false);
-  const [result, setResult] = useState<OptimizationResult | null>(null);
+  const inputs = useMemo(() => ({ stocks, cuts, kerf, padding, groupMultipliers }),
+    [stocks, cuts, kerf, padding, groupMultipliers]);
+  const [solution, setSolution] = useState<{ inputs: typeof inputs; plan: OptimizationResult } | null>(null);
+  const result = solution?.inputs === inputs ? solution.plan : null;
   const [showLabels, setShowLabels] = useState(true);
   const [hoveredPart, setHoveredPart] = useState<{ sheetIndex: number; cutIndex: number } | null>(null);
-  const [gridSize] = useState(0.125); // 1/8" default snap
+  const gridSize = units === 'mm' ? mmToIn(1) : 0.125;
   const [excludedKeys, setExcludedKeys] = useState<Set<PartInstanceKey>>(new Set());
   const [initialLayoutOverrides, setInitialLayoutOverrides] = useState<ManualOverrides | undefined>(undefined);
-  const [shouldRestoreLayout, setShouldRestoreLayout] = useState(false);
+  const [ready, setReady] = useState(false);
 
   const AUTO_OPTIMIZE_STORAGE_KEY = `project-auto-optimize-${id}`;
   const stats = useMemo(() => result ? calculateStats(result) : null, [result]);
@@ -1056,13 +1070,14 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
   const stepFilenameMap = useMemo(() => buildStepFilenameMap(stepFiles), [stepFiles]);
   const stepSessionMap = useMemo(() => buildStepSessionMap(stepFiles), [stepFiles]);
 
-  const expandedEffectiveCuts = useMemo(() => {
-    const effectiveCuts = cuts.map(c => {
-      const mult = c.group ? (groupMultipliers[c.group] ?? 1) : 1;
-      return mult > 1 ? { ...c, qty: c.qty * mult } : c;
-    });
-    return expandCutsWithKeys(effectiveCuts);
-  }, [cuts, groupMultipliers]);
+  const effectiveCuts = useMemo(() => cuts.map(c => {
+    const mult = c.group ? (groupMultipliers[c.group] ?? 1) : 1;
+    return mult > 1 ? { ...c, qty: c.qty * mult } : c;
+  }), [cuts, groupMultipliers]);
+  const inputError = checkInputs(stocks, effectiveCuts);
+  const expandedEffectiveCuts = useMemo(
+    () => inputError ? [] : expandCutsWithKeys(effectiveCuts), [effectiveCuts, inputError]
+  );
 
   const excludedCuts = useMemo(
     () => expandedEffectiveCuts.filter(c => excludedKeys.has(c.instanceKey)),
@@ -1070,7 +1085,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
   );
 
   useEffect(() => {
-    if (!project) return;
+    if (!project || inputError) return;
     const validKeys = new Set<PartInstanceKey>(expandedEffectiveCuts.map(c => c.instanceKey));
     setExcludedKeys(prev => {
       let changed = false;
@@ -1081,9 +1096,12 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       });
       return changed ? next : prev;
     });
-  }, [project, expandedEffectiveCuts]);
+  }, [project, expandedEffectiveCuts, inputError]);
 
-  const runOptimization = useCallback((keepPins: boolean, nextExcludedKeys: Set<PartInstanceKey> = excludedKeys) => {
+  const runOptimization = useCallback(async (
+    keepPins: boolean, nextExcludedKeys = excludedKeys, restoring = false,
+  ) => {
+    if (inputError) return;
     const optimizableCuts = expandedEffectiveCuts.filter(c => !nextExcludedKeys.has(c.instanceKey));
     const pinned = keepPins && result
       ? buildPinnedPlacements(result, overrides).filter(p => !nextExcludedKeys.has(p.key))
@@ -1091,13 +1109,29 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
     const assigned = keepPins && result
       ? buildSheetAssignments(result, overrides).filter(a => !nextExcludedKeys.has(a.key))
       : [];
-    setResult(optimizeCutsBest(stocks, optimizableCuts, kerf, padding, pinned, assigned));
-  }, [excludedKeys, expandedEffectiveCuts, kerf, overrides, padding, result, stocks]);
+    const plan = await optimize(stocks, optimizableCuts, kerf, padding, pinned, assigned,
+      keepPins && result ? result.sheets : []);
+    if (!plan) return;
+    setSolution({ inputs, plan });
+    setExcludedKeys(nextExcludedKeys);
+    setExportError('');
+    if (!restoring) {
+      layoutDispatch({ type: 'RESET' });
+      if (keepPins) layoutDispatch({ type: 'LOAD', overrides: remapConstraints(plan, overrides) });
+    }
+  }, [excludedKeys, expandedEffectiveCuts, inputError, inputs, kerf, layoutDispatch, optimize, overrides, padding, result, stocks]);
 
-  const handleOptimize = useCallback((keepPins: boolean) => {
-    setIsDirty(true);
-    runOptimization(keepPins);
-  }, [runOptimization]);
+  const handleOptimize = (keepPins: boolean) => void runOptimization(keepPins);
+
+  // Never display or export a previous solution after the inputs change.
+  useEffect(() => {
+    cancel();
+    if (solution && solution.inputs !== inputs) {
+      setSolution(null);
+      layoutDispatch({ type: 'RESET' });
+      setExportError('');
+    }
+  }, [inputs, cancel, layoutDispatch, solution]);
 
   const excludeKeysFromOptimization = useCallback((keys: PartInstanceKey[]) => {
     if (keys.length === 0) return;
@@ -1110,7 +1144,6 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       }
     }
     if (!changed) return;
-    setExcludedKeys(next);
     layoutDispatch({ type: 'DESELECT_ALL' });
     runOptimization(true, next);
   }, [excludedKeys, layoutDispatch, runOptimization]);
@@ -1123,87 +1156,59 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       if (next.delete(key)) changed = true;
     }
     if (!changed) return;
-    setExcludedKeys(next);
     runOptimization(true, next);
   }, [excludedKeys, runOptimization]);
 
   const restoreAllExcluded = useCallback(() => {
     if (excludedKeys.size === 0) return;
     const next = new Set<PartInstanceKey>();
-    setExcludedKeys(next);
     runOptimization(true, next);
   }, [excludedKeys, runOptimization]);
 
   // Keyboard shortcuts
   useKeyboardShortcuts({
-    onRotate: () => { if (resultRef.current) rotateSelected(resultRef.current.sheets); },
-    onDelete: () => excludeKeysFromOptimization([...selectedKeys]),
+    onRotate: () => { if (!busy && resultRef.current) rotateSelected(resultRef.current.sheets); },
+    onDelete: () => { if (!busy) excludeKeysFromOptimization([...selectedKeys]); },
     onEscape: () => layoutDispatch({ type: 'DESELECT_ALL' }),
     onSelectAll: () => {
       if (!resultRef.current) return;
       const allKeys = resultRef.current.sheets.flatMap(s => s.cuts.map(c => c.instanceKey));
       layoutDispatch({ type: 'SELECT', keys: allKeys, additive: false });
     },
-    onUndo: () => layoutDispatch({ type: 'UNDO' }),
-    onRedo: () => layoutDispatch({ type: 'REDO' }),
-    onPin: () => { if (resultRef.current) pinSelected(resultRef.current.sheets); },
-    onUnpin: () => unpinSelected(),
+    onUndo: () => !busy && layoutDispatch({ type: 'UNDO' }),
+    onRedo: () => !busy && layoutDispatch({ type: 'REDO' }),
+    onPin: () => { if (!busy && resultRef.current) pinSelected(resultRef.current.sheets); },
+    onUnpin: () => { if (!busy) unpinSelected(); },
   });
 
   useEffect(() => {
-    fetchProject();
+    const controller = new AbortController();
+    void fetchProject(controller.signal);
+    return () => controller.abort();
   }, [id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (loading || result || stocks.length === 0 || cuts.length === 0 || !layoutStateHydrated) return;
-
-    let shouldAutoOptimize = shouldRestoreLayout;
+    if (!layoutStateHydrated || !project || ready) return;
+    setReady(true);
+    let auto = project.layoutHasActive;
     try {
-      shouldAutoOptimize = shouldAutoOptimize || sessionStorage.getItem(AUTO_OPTIMIZE_STORAGE_KEY) === '1';
+      auto ||= sessionStorage.getItem(AUTO_OPTIMIZE_STORAGE_KEY) === '1';
       sessionStorage.removeItem(AUTO_OPTIMIZE_STORAGE_KEY);
-    } catch {
-      // Ignore browser storage failures.
-    }
+    } catch { /* sessionStorage may be unavailable */ }
+    if (!auto || inputError || !stocks.length || !cuts.length) return;
+    const restored = restorePlan(project.planInches, stocks,
+      expandedEffectiveCuts.filter(c => !excludedKeys.has(c.instanceKey)));
+    if (restored) setSolution({ inputs, plan: restored });
+    else void runOptimization(false, excludedKeys, true);
+  }, [AUTO_OPTIMIZE_STORAGE_KEY, cuts.length, excludedKeys, expandedEffectiveCuts, inputError,
+    inputs, layoutStateHydrated, project, ready, runOptimization, stocks]);
 
-    if (!shouldAutoOptimize) return;
-    runOptimization(false);
-  }, [
-    AUTO_OPTIMIZE_STORAGE_KEY,
-    cuts.length,
-    layoutStateHydrated,
-    loading,
-    result,
-    runOptimization,
-    shouldRestoreLayout,
-    stocks.length,
-  ]);
-
-  useEffect(() => {
-    if (!result) return;
-    setShouldRestoreLayout(true);
-  }, [result]);
-
-  // Auto-save 1.5 s after any change to the editable project data.
-  // A ref guards against firing on the initial data load.
-  const isLoaded = useRef(false);
-  useEffect(() => {
-    if (loading || !layoutEditorHydrated) return;
-    if (!isLoaded.current) {
-      const baselineTimer = window.setTimeout(() => {
-        isLoaded.current = true;
-      }, 300);
-      return () => window.clearTimeout(baselineTimer);
-    }
-    setIsDirty(true);
-    const t = setTimeout(() => saveProject(), 1500);
-    return () => clearTimeout(t);
-  }, [cuts, excludedKeys, groupMultipliers, kerf, layoutEditorHydrated, loading, overrides, padding, result, stocks]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  async function fetchProject() {
+  async function fetchProject(signal: AbortSignal) {
     try {
-      const res = await fetch(`/api/v1/projects/${id}`);
+      const res = await fetch(`/api/v1/projects/${id}`, { signal });
       if (res.ok) {
         const data = await res.json() as Project;
+        if (signal.aborted) return;
         setProject(data);
         const storageUnits = data.units === 'mm' ? 'mm' : 'in';
         setStocks(data.stocks.map((stock, index) => toAppStock(dimensionsToLayout(stock, storageUnits), index)));
@@ -1217,66 +1222,63 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
         );
         setExcludedKeys(new Set((data.layoutExcludedKeys ?? []) as PartInstanceKey[]));
         setInitialLayoutOverrides(layoutOverridesInUnits((data.layoutOverrides ?? {}) as ManualOverrides, storageUnits, 'in'));
-        setShouldRestoreLayout(Boolean(data.layoutHasActive));
         try {
           const parsed = JSON.parse(data.groupMultipliers ?? '{}');
           if (parsed && typeof parsed === 'object') setGroupMultipliers(parsed);
         } catch { /* ignore malformed JSON */ }
       } else if (res.status === 404) {
-        router.push('/dashboard');
+        router.replace('/cut-list');
+      } else {
+        throw new Error('Could not load this project.');
       }
-    } catch (error) {
-      console.error('Failed to fetch project:', error);
+    } catch {
+      if (!signal.aborted) setLoadError('Could not load this layout. Check your connection and try again.');
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   }
 
-  const saveProject = async () => {
-    if (!project) return;
+  const savePayload = useMemo(() => {
+    if (!ready || !project) return null;
     const storageUnits = project.units === 'mm' ? 'mm' : 'in';
-    setSaving(true);
-    try {
-      const response = await fetch(`/api/v1/projects/${id}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          kerf: layoutDimension(kerf, 'in', storageUnits),
-          units: storageUnits,
-          groupMultipliers,
-          layoutOverrides: layoutOverridesInUnits(overrides, 'in', storageUnits),
-          layoutExcludedKeys: [...excludedKeys],
-          layoutPadding: layoutDimension(padding, 'in', storageUnits),
-          layoutHasActive: Boolean(result),
-          stepActiveFileId: project.stepActiveFileId ?? null,
-          stocks: stocks.map((stock) => {
-            const s = dimensionsFromLayout(stock, storageUnits);
-            return {
-              id: s.dbId, name: s.name, l: s.l, w: s.w, t: s.t, qty: s.qty, mat: s.mat,
-            };
-          }),
-          cuts: cuts.map((cut) => {
-            const c = dimensionsFromLayout(cut, storageUnits);
-            return {
-              id: c.dbId,
-              label: c.label, l: c.l, w: c.w, t: c.t, qty: c.qty, mat: c.mat,
-              group: c.group,
-              stepFileId: c.stepFileId,
-              stepSessionId: c.stepSessionId,
-              stepBodyIndex: c.stepBodyIndex,
-              stepFaceIndex: c.stepFaceIndex,
-            };
-          }),
-        }),
-      });
-      if (!response.ok) throw new Error('Could not save the layout.');
-      setIsDirty(false);
-    } catch (error) {
-      console.error('Failed to save project:', error);
-    } finally {
-      setSaving(false);
-    }
-  };
+    return JSON.stringify({
+      kerf: layoutDimension(kerf, 'in', storageUnits),
+      units: storageUnits,
+      groupMultipliers,
+      layoutOverrides: layoutOverridesInUnits(overrides, 'in', storageUnits),
+      layoutExcludedKeys: [...excludedKeys],
+      layoutPadding: layoutDimension(padding, 'in', storageUnits),
+      layoutHasActive: Boolean(result),
+      planInches: result ? savePlan(result) : undefined,
+      stocks: stocks.map((stock) => {
+        const s = dimensionsFromLayout(stock, storageUnits);
+        return {
+          id: s.dbId, name: s.name, l: s.l, w: s.w, t: s.t, qty: s.qty, mat: s.mat,
+        };
+      }),
+      cuts: cuts.map((cut) => {
+        const c = dimensionsFromLayout(cut, storageUnits);
+        return {
+          id: c.dbId,
+          label: c.label, l: c.l, w: c.w, t: c.t, qty: c.qty, mat: c.mat,
+          group: c.group,
+          stepFileId: c.stepFileId,
+          stepSessionId: c.stepSessionId,
+          stepBodyIndex: c.stepBodyIndex,
+          stepFaceIndex: c.stepFaceIndex,
+        };
+      }),
+    });
+  }, [ready, project, cuts, excludedKeys, groupMultipliers, kerf, overrides, padding, result, stocks]);
+  const { save: saveProject, saving, isDirty, error: saveError } =
+    useLayoutSave(id, project?.updatedAt, savePayload);
+
+  function followProjectLink(event: React.MouseEvent<HTMLAnchorElement>) {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || (!saving && !isDirty)) return;
+    event.preventDefault();
+    const href = event.currentTarget.pathname;
+    void saveProject().then(ok => { if (ok) router.push(href); });
+  }
 
   const addStock = (preset?: typeof STOCK_PRESETS[0]) => {
     const s = preset || { name: 'Custom', length: 96, width: 48 };
@@ -1284,7 +1286,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       id: Date.now(),
       dbId: createId(),
       name: s.name, l: s.length, w: s.width,
-      t: (s as typeof STOCK_PRESETS[0]).thickness ?? 0, qty: 1, mat: 'Plywood',
+      t: (s as typeof STOCK_PRESETS[0]).thickness ?? 0, qty: 1, mat: stockMaterial(s.name),
     }]);
   };
 
@@ -1292,24 +1294,32 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
   const removeCut = (cutId: number) => setCuts(cuts.filter((c) => c.id !== cutId));
 
   const dim = useCallback((val: number) => {
-    if (units === 'mm') return inToMM(val).toFixed(1);
-    return toFraction(val);
+    if (units === 'in' && Math.abs(val * 32 - Math.round(val * 32)) < 1e-8) return toFraction(val);
+    return format(val, units);
   }, [units]);
 
   const unitLabel = units === 'mm' ? 'mm' : 'in';
   const toProjectMm = inToMM;
 
-  const csvCell = useCallback((value: string | number) => {
-    const text = String(value);
-    return /[",\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
-  }, []);
+  const mergedSheets = useMemo(
+    () => result?.sheets.map((s, i) => buildMergedSheet(s, i, overrides, result.sheets)) ?? [],
+    [result, overrides]
+  );
+  const hasConflicts = useMemo(() => !!result && (
+    mergedSheets.some((cuts, i) => findConflicts(cuts, result.sheets[i], kerf, padding).size > 0) ||
+    mergedSheets.reduce((n, cuts) => n + cuts.length, 0) + result.unplaced.length + excludedCuts.length !== expandedEffectiveCuts.length
+  ), [result, mergedSheets, kerf, padding, excludedCuts, expandedEffectiveCuts]);
+  const missingGeometry = mergedSheets.some(sheet => sheet.some(c =>
+    (c.stepFileId || c.stepSessionId) && (c.stepFaceIndex == null || c.stepBodyIndex == null ||
+      (c.stepFileId && !stepSessionMap.has(c.stepFileId)))
+  ));
 
   const buildSheetContext = useCallback((sheetIdx: number) => {
     if (!result) return null;
     const sheet = result.sheets[sheetIdx];
     if (!sheet) return null;
 
-    const mergedCuts = buildMergedSheet(sheet, sheetIdx, overrides, result.sheets);
+    const mergedCuts = mergedSheets[sheetIdx];
     const numberedCuts: NumberedPlacedCut[] = [...mergedCuts]
       .sort((a, b) => {
         const areaDiff = (b.pw * b.ph) - (a.pw * a.ph);
@@ -1328,7 +1338,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
     const dimCuts = mergedCuts.filter((c) => !c.stepFileId && !c.stepSessionId);
 
     const payload: SheetExportPayload | null =
-      stepCuts.length === 0 && dimCuts.length === 0
+      hasConflicts || stepCuts.length + dimCuts.length !== mergedCuts.length || !mergedCuts.length
         ? null
         : {
           session_id: stepCuts[0]?.sessionId ?? '',
@@ -1340,21 +1350,23 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
             face_index: cut.stepFaceIndex!,
             body_name: cut.label,
             x_mm: toProjectMm(cut.x),
-            y_mm: toProjectMm(cut.y),
+            y_mm: toProjectMm(sheet.l - cut.y - cut.ph),
+            w_mm: toProjectMm(cut.pw),
+            h_mm: toProjectMm(cut.ph),
             rot: cut.rot,
             session_id: sessionId,
           })),
           rect_placements: dimCuts.map((c) => ({
             body_name: c.label,
             x_mm: toProjectMm(c.x),
-            y_mm: toProjectMm(c.y),
+            y_mm: toProjectMm(sheet.l - c.y - c.ph),
             w_mm: toProjectMm(c.pw),
             h_mm: toProjectMm(c.ph),
           })),
         };
 
     return { sheet, mergedCuts, numberedCuts, payload };
-  }, [overrides, result, stepSessionMap, toProjectMm]);
+  }, [mergedSheets, hasConflicts, result, stepSessionMap, toProjectMm]);
 
   const fetchSheetPreviewData = useCallback(async (sheetIdx: number): Promise<SheetPreviewData | null> => {
     const context = buildSheetContext(sheetIdx);
@@ -1366,7 +1378,10 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       body: JSON.stringify(context.payload),
     });
 
-    if (!res.ok) return null;
+    if (!res.ok) {
+      const data = await res.json().catch(() => null);
+      throw new Error(data?.detail ?? 'Could not preview this sheet.');
+    }
     return res.json();
   }, [buildSheetContext]);
 
@@ -1410,7 +1425,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       a.click();
       URL.revokeObjectURL(url);
     } catch (e) {
-      console.error('Sheet DXF download failed:', e);
+      setExportError(e instanceof Error ? e.message : 'Sheet DXF download failed.');
     }
   };
 
@@ -1444,7 +1459,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       }
 
       if (exportErrors.length > 0) {
-        zip.file('export-errors.txt', exportErrors.join('\n'));
+        throw new Error(exportErrors.join(' '));
       }
       if (exportedCount === 0) {
         throw new Error(exportErrors[0] ?? 'No sheet DXFs were available to export');
@@ -1458,7 +1473,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       a.click();
       URL.revokeObjectURL(bundleUrl);
     } catch (error) {
-      console.error('All sheet DXF download failed:', error);
+      setExportError(error instanceof Error ? error.message : 'Sheet DXF download failed.');
     } finally {
       setExporting(false);
     }
@@ -1474,7 +1489,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
     try {
       setSheetPreview(await fetchSheetPreviewData(sheetIdx));
     } catch (e) {
-      console.error('Sheet DXF preview failed:', e);
+      setExportError(e instanceof Error ? e.message : 'Sheet DXF preview failed.');
     } finally {
       setSheetPreviewLoading(false);
     }
@@ -1484,7 +1499,8 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
     const sessionId = cut.stepFileId
       ? stepSessionMap.get(cut.stepFileId) ?? null
       : cut.stepSessionId ?? null;
-    if (!sessionId || cut.stepBodyIndex === undefined || cut.stepFaceIndex === undefined) return;
+    if (!sessionId || cut.stepBodyIndex === undefined || cut.stepFaceIndex === undefined)
+      return setExportError('Reopen the project to restore this STEP file.');
     try {
       const res = await fetch('/api/v1/step/export', {
         method: 'POST',
@@ -1496,7 +1512,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
           face_index: cut.stepFaceIndex,
         }),
       });
-      if (!res.ok) return;
+      if (!res.ok) throw new Error('Could not export this face. Reopen the project and try again.');
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -1505,13 +1521,14 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       a.click();
       URL.revokeObjectURL(url);
     } catch (e) {
-      console.error('Part DXF download failed:', e);
+      setExportError(e instanceof Error ? e.message : 'Part DXF download failed.');
     }
   };
 
   const buildCutListCsvContent = useCallback(() => {
     if (!result) return null;
 
+    const csvDim = (n: number) => format(n, units);
     const rows = [[
       'Sheet',
       'Part #',
@@ -1531,10 +1548,10 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
           `Sheet ${i + 1} (${context.sheet.name})`,
           c.partNumber,
           c.label,
-          dim(Math.max(c.pw, c.ph)),
-          dim(Math.min(c.pw, c.ph)),
-          dim(c.x),
-          dim(c.y),
+          csvDim(Math.max(c.pw, c.ph)),
+          csvDim(Math.min(c.pw, c.ph)),
+          csvDim(c.x),
+          csvDim(c.y),
           c.rot ? 'Yes' : 'No',
         ].map(csvCell).join(','));
       });
@@ -1548,8 +1565,8 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
           'N/A',
           '',
           c.label,
-          dim(Math.max(c.l, c.w)),
-          dim(Math.min(c.l, c.w)),
+          csvDim(Math.max(c.l, c.w)),
+          csvDim(Math.min(c.l, c.w)),
           '',
           '',
           '',
@@ -1558,7 +1575,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
     }
 
     return rows.join('\n');
-  }, [buildSheetContext, csvCell, dim, result, unitLabel]);
+  }, [buildSheetContext, result, unitLabel, units]);
 
   const downloadCutListCSV = () => {
     const csvContent = buildCutListCsvContent();
@@ -1574,54 +1591,10 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
 
   const buildLayoutSvgContent = useCallback(() => {
     if (!result) return null;
-    const padding = 50;
-    const sheetGap = 40;
-    const scale = 4;
-    const tickInterval = 12;
-
-    let totalHeight = padding;
-    result.sheets.forEach((s) => { totalHeight += s.l * scale + sheetGap + 30; });
-    const maxWidth = Math.max(...result.sheets.map((s) => s.w * scale)) + padding * 2;
-
-    let svgContent = `<svg xmlns="http://www.w3.org/2000/svg" width="${maxWidth}" height="${totalHeight}" style="background: #f8fafc; font-family: system-ui, sans-serif;">`;
-
-    let yOffset = padding;
-    result.sheets.forEach((sheet, i) => {
-      const context = buildSheetContext(i);
-      if (!context) return;
-      svgContent += `<text x="${padding}" y="${yOffset + 16}" fill="#334155" font-size="14" font-weight="500">Sheet ${i + 1}: ${sheet.name} (${dim(sheet.w)} × ${dim(sheet.l)} ${unitLabel})</text>`;
-      yOffset += 24;
-
-      for (let tick = 0; tick <= sheet.w; tick += tickInterval) {
-        const x = padding + tick * scale;
-        svgContent += `<line x1="${x}" y1="${yOffset - 15}" x2="${x}" y2="${yOffset - 5}" stroke="#94a3b8" stroke-width="1"/>`;
-        svgContent += `<text x="${x}" y="${yOffset - 18}" text-anchor="middle" fill="#94a3b8" font-size="9">${dim(tick)}</text>`;
-      }
-      for (let tick = 0; tick <= sheet.l; tick += tickInterval) {
-        const y = yOffset + tick * scale;
-        svgContent += `<line x1="${padding - 15}" y1="${y}" x2="${padding - 5}" y2="${y}" stroke="#94a3b8" stroke-width="1"/>`;
-        svgContent += `<text x="${padding - 18}" y="${y + 3}" text-anchor="end" fill="#94a3b8" font-size="9">${dim(tick)}</text>`;
-      }
-
-      svgContent += `<rect x="${padding}" y="${yOffset}" width="${sheet.w * scale}" height="${sheet.l * scale}" fill="#e2e8f0" stroke="#94a3b8" stroke-width="2"/>`;
-
-      context.numberedCuts.forEach((c, j) => {
-        const col = CUT_COLORS[j % CUT_COLORS.length];
-        const x = padding + c.x * scale;
-        const y = yOffset + c.y * scale;
-        const w = c.pw * scale;
-        const h = c.ph * scale;
-        svgContent += `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${col}" fill-opacity="0.5" stroke="${col}" stroke-width="1.5"/>`;
-        svgContent += `<text x="${x + w / 2}" y="${y + h / 2 - 6}" text-anchor="middle" fill="white" font-size="${Math.min(w, h) / 6}">${c.label}</text>`;
-        svgContent += `<text x="${x + w / 2}" y="${y + h / 2 + 10}" text-anchor="middle" fill="#64748b" font-size="${Math.min(w, h) / 8}">${dim(c.pw)} × ${dim(c.ph)} ${unitLabel}${c.rot ? ' (R)' : ''}</text>`;
-      });
-
-      yOffset += sheet.l * scale + sheetGap;
-    });
-
-    svgContent += '</svg>';
-    return svgContent;
-  }, [buildSheetContext, dim, result, unitLabel]);
+    return layoutSvg(result.sheets.map((sheet, i) => ({
+      ...sheet, cuts: buildSheetContext(i)?.numberedCuts ?? [],
+    })), units);
+  }, [buildSheetContext, result, units]);
 
   const downloadLayoutSVG = () => {
     const svgContent = buildLayoutSvgContent();
@@ -1639,6 +1612,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
     if (!result) return null;
 
     const partOperationCache = new Map<string, Promise<PartOperationSummary | null>>();
+    const { jsPDF } = await import('jspdf');
     const pdf = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'letter' });
     const pageWidth = pdf.internal.pageSize.getWidth();
     const pageHeight = pdf.internal.pageSize.getHeight();
@@ -1814,7 +1788,8 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       let previewData: SheetPreviewData | null = null;
       try {
         previewData = await fetchSheetPreviewData(sheetIdx);
-      } catch {
+      } catch (error) {
+        if (numberedCuts.some(c => c.stepFileId || c.stepSessionId)) throw error;
         previewData = null;
       }
       const operationSummaries = new Map(
@@ -1904,7 +1879,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
 
       numberedCuts.forEach((cut) => {
         const centerX = drawingX + toProjectMm(cut.x + cut.pw / 2) * previewScale;
-        const centerY = drawingY + (sheetLengthMm - toProjectMm(cut.y + cut.ph / 2)) * previewScale;
+        const centerY = drawingY + toProjectMm(cut.y + cut.ph / 2) * previewScale;
         const badgeRadius = Math.max(
           7,
           Math.min(12, Math.min(toProjectMm(cut.pw) * previewScale, toProjectMm(cut.ph) * previewScale) * 0.28)
@@ -1929,6 +1904,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
         operationSummaries
       );
       while (nextRow < numberedCuts.length) {
+        const previousRow = nextRow;
         pdf.addPage('letter', 'landscape');
         pdf.setFont('helvetica', 'bold');
         pdf.setFontSize(12);
@@ -1948,6 +1924,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
           sheet.t,
           operationSummaries
         );
+        if (nextRow <= previousRow) throw new Error('A part label is too long for the PDF.');
       }
     }
 
@@ -1976,16 +1953,28 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
           partNumber: index + 1,
         })) as NumberedPlacedCut[];
 
-      renderSheetTable(tableCuts, 0, margin, margin + 20, pageWidth - margin * 2, pageHeight - margin, 0);
+      let start = 0;
+      while (start < tableCuts.length) {
+        if (start) {
+          pdf.addPage('letter', 'landscape');
+          pdf.text('Unplaced parts (continued)', margin, margin);
+        }
+        const next = renderSheetTable(tableCuts, start, margin, margin + 20, pageWidth - margin * 2, pageHeight - margin, 0);
+        if (next <= start) throw new Error('A part label is too long for the PDF.');
+        start = next;
+      }
     }
 
     return pdf;
   }, [buildSheetContext, dim, fetchSheetPreviewData, project?.name, result, stats, stepFilenameMap, stepSessionMap, toProjectMm, unitLabel, units]);
 
   const downloadPDF = async () => {
-    const pdf = await buildCutListPdf();
-    if (!pdf) return;
-    pdf.save(`${project?.name ?? 'cut-list'}.pdf`);
+    try {
+      const pdf = await buildCutListPdf();
+      pdf?.save(`${project?.name ?? 'cut-list'}.pdf`);
+    } catch (error) {
+      setExportError(error instanceof Error ? error.message : 'Could not create the PDF.');
+    }
   };
 
   const downloadProjectBundle = async () => {
@@ -2004,7 +1993,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
           `step-file-${index + 1}`
         );
         const extension = stepFile.filename.match(/\.stp$/i) ? '.stp' : '.step';
-        const fileName = `${safeStem}${extension}`;
+        const fileName = `${index + 1}-${safeStem}${extension}`;
 
         try {
           const res = await fetch(`/api/v1/projects/${id}/step-files/${stepFile.id}/file`);
@@ -2130,7 +2119,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
       a.click();
       URL.revokeObjectURL(bundleUrl);
     } catch (error) {
-      console.error('Project bundle export failed:', error);
+      setExportError(error instanceof Error ? error.message : 'Could not export this project.');
     } finally {
       setExportingBundle(false);
     }
@@ -2147,10 +2136,12 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
     );
   }
 
-  if (!project) return null;
+  if (!project) return <div className="p-6" role="alert">{loadError}
+    <button className="ml-3 underline" onClick={() => window.location.reload()}>Retry</button>
+  </div>;
 
-  const totalPartCount = cuts.reduce((sum, cut) => sum + Math.max(1, cut.qty || 1), 0);
-  const canOptimize = cuts.length > 0 && stocks.length > 0;
+  const totalPartCount = countParts(effectiveCuts);
+  const canOptimize = !inputError && cuts.length > 0 && stocks.length > 0;
 
   return (
     <div className="flex min-h-full flex-col bg-white xl:h-full xl:overflow-hidden">
@@ -2161,6 +2152,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
             <Link
               href={`/projects/${id}`}
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-[var(--muted)] hover:bg-black/[0.04] hover:text-[var(--ink)]"
+              onClick={followProjectLink}
               aria-label="Back to parts"
             >
               ←
@@ -2168,7 +2160,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="truncate text-sm font-semibold text-[var(--ink)]">{project.name}</h1>
-                <span className="text-[10px] font-medium text-[var(--muted)]">
+                <span className="text-[11px] font-medium text-[var(--muted)]">
                   {saving ? 'Saving…' : isDirty ? 'Unsaved changes' : 'Saved'}
                 </span>
               </div>
@@ -2178,17 +2170,17 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
             </div>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5">
             <UnitToggle value={units} onChange={setUnits} compact />
             <button
               onClick={downloadProjectBundle}
-              disabled={exportingBundle}
+              disabled={exportingBundle || hasConflicts || busy || missingGeometry}
               className="rounded px-2 py-1.5 text-[11px] font-medium text-[var(--muted)] hover:bg-black/[0.04] hover:text-[var(--ink)] disabled:opacity-40"
             >
               {exportingBundle ? 'Exporting…' : 'Project bundle'}
             </button>
             <button
-              onClick={saveProject}
+              onClick={() => void saveProject()}
               disabled={saving || !isDirty}
               className="rounded-md bg-[var(--ink)] px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-[#2c3d35] disabled:cursor-not-allowed disabled:opacity-35"
             >
@@ -2198,6 +2190,14 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
         </div>
       </div>
 
+      {(saveError || exportError || optimizerError || hasConflicts || missingGeometry || inputError) && (
+        <div role="alert" className="border-b border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-950">
+          {saveError || exportError || optimizerError || inputError || (hasConflicts
+            ? 'Export paused. Resolve the highlighted conflicts in sheet margin, kerf, material or thickness, or optimize again.'
+            : 'Some STEP geometry is unavailable. Reopen this project to restore the files before exporting DXFs.')}
+          {exportError && <button onClick={() => setExportError('')} className="ml-2 underline">Dismiss</button>}
+        </div>
+      )}
       <div className="flex flex-col xl:min-h-0 xl:flex-1 xl:flex-row">
 
       {/* ── LEFT PANEL ──────────────────────────────────────────────────────── */}
@@ -2208,7 +2208,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
           <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-2.5 [&::-webkit-details-marker]:hidden">
             <div>
               <h2 className="text-xs font-semibold text-[var(--ink)]">Cut settings</h2>
-              <p className="text-[10px] text-[var(--muted)]">{dim(kerf)} {unitLabel} kerf · {dim(padding)} {unitLabel} margin</p>
+              <p className="text-[11px] text-[var(--muted)]">{dim(kerf)} {unitLabel} kerf · {dim(padding)} {unitLabel} margin</p>
             </div>
             <svg className="h-3.5 w-3.5 text-[var(--muted)] transition-transform group-open:rotate-180" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
               <path d="m4 6 4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
@@ -2225,7 +2225,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
                   onChange={setKerf}
                   className="w-20 rounded border border-[var(--line)] bg-white px-2 py-1 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
                 />
-                <span className="text-[10px] text-[var(--muted)]">{unitLabel}</span>
+                <span className="text-[11px] text-[var(--muted)]">{unitLabel}</span>
               </div>
             </div>
             <div>
@@ -2235,7 +2235,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
                   <button
                     key={k.value}
                     onClick={() => setKerf(k.value)}
-                    className={`rounded px-2 py-1 text-[10px] ${kerf === k.value ? 'bg-[var(--ink)] text-white' : 'border border-[var(--line)] text-[var(--muted)] hover:bg-black/[0.03]'}`}
+                    className={`rounded px-2 py-1 text-[11px] ${kerf === k.value ? 'bg-[var(--ink)] text-white' : 'border border-[var(--line)] text-[var(--muted)] hover:bg-black/[0.03]'}`}
                   >
                     {dim(k.value)}
                   </button>
@@ -2253,7 +2253,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
                   onChange={setPadding}
                   className="w-20 rounded border border-[var(--line)] bg-white px-2 py-1 text-xs text-[var(--ink)] outline-none focus:border-[var(--accent)]"
                 />
-                <span className="text-[10px] text-[var(--muted)]">{unitLabel}</span>
+                <span className="text-[11px] text-[var(--muted)]">{unitLabel}</span>
               </div>
             </div>
             <div>
@@ -2263,7 +2263,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
                   <button
                     key={p.value}
                     onClick={() => setPadding(p.value)}
-                    className={`rounded px-2 py-1 text-[10px] ${padding === p.value ? 'bg-[var(--ink)] text-white' : 'border border-[var(--line)] text-[var(--muted)] hover:bg-black/[0.03]'}`}
+                    className={`rounded px-2 py-1 text-[11px] ${padding === p.value ? 'bg-[var(--ink)] text-white' : 'border border-[var(--line)] text-[var(--muted)] hover:bg-black/[0.03]'}`}
                   >
                     {p.value === 0 ? 'None' : dim(p.value)}
                   </button>
@@ -2285,14 +2285,14 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
         </details>
 
         {/* Stock */}
-        <div className="order-2 space-y-2 border-b border-[var(--line)] px-4 py-3">
-          <div className="flex items-center justify-between gap-2">
+        <div className="order-1 space-y-2 border-b border-[var(--line)] px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-xs font-semibold text-[var(--ink)]">Material &amp; stock</h2>
-              <p className="text-[10px] text-[var(--muted)]">{stocks.length || 'No'} stock type{stocks.length === 1 ? '' : 's'}</p>
+              <p className="text-[11px] text-[var(--muted)]">{stocks.length || 'No'} stock type{stocks.length === 1 ? '' : 's'}</p>
             </div>
             <div className="flex min-w-0 gap-1">
-              <select
+              <select aria-label="Add a stock preset"
                 onChange={(e) => {
                   if (e.target.value) {
                     const p = STOCK_PRESETS.find((x) => x.name === e.target.value);
@@ -2300,16 +2300,17 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
                     e.target.value = '';
                   }
                 }}
-                className="min-w-0 rounded border border-[var(--line)] bg-white px-2 py-1 text-[10px] text-[var(--foreground)]"
+                className="min-w-0 rounded border border-[var(--line)] bg-white px-2 py-1 text-[11px] text-[var(--foreground)]"
                 defaultValue=""
               >
                 <option value="">Add preset…</option>
                 {STOCK_PRESETS.map((p) => <option key={p.name} value={p.name}>{p.name}</option>)}
               </select>
-              <button onClick={() => addStock()} className="rounded px-1.5 py-1 text-[10px] font-medium text-[var(--accent-dark)] hover:bg-[var(--accent-soft)]">+ Custom</button>
+              <button onClick={() => addStock()} className="rounded px-1.5 py-1 text-[11px] font-medium text-[var(--accent-dark)] hover:bg-[var(--accent-soft)]">+ Custom</button>
             </div>
           </div>
-          <table className="w-full text-xs">
+          <div className="overflow-x-auto">
+          <table className={`w-full table-fixed text-xs ${showAdv ? "min-w-[368px]" : "min-w-[276px]"}`}>
             <thead>
               <tr className="text-[var(--muted)]">
                 <th className="text-left font-normal pb-1">Name</th>
@@ -2325,7 +2326,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
               {stocks.map((s) => (
                 <tr key={s.id} className="border-t border-[var(--line)]">
                   <td className="py-0.5">
-                    <input value={s.name} onChange={(e) => setStocks(stocks.map((x) => x.id === s.id ? { ...x, name: e.target.value } : x))} className="w-full bg-transparent py-1 outline-none text-[var(--foreground)]" />
+                    <input aria-label="Stock name" value={s.name} onChange={(e) => setStocks(stocks.map((x) => x.id === s.id ? { ...x, name: e.target.value } : x))} className="w-full bg-transparent py-1 outline-none text-[var(--foreground)]" />
                   </td>
                   <td className="py-0.5">
                     <LayoutDimensionInput units={units} label={`Length for ${s.name}`} value={s.l} onChange={(value) => setStocks(stocks.map((x) => x.id === s.id ? { ...x, l: value } : x))} className="bg-transparent w-full text-right outline-none text-slate-700 text-xs" />
@@ -2337,17 +2338,17 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
                     <LayoutDimensionInput units={units} label={`Thickness for ${s.name}`} value={s.t ?? 0} onChange={(value) => setStocks(stocks.map((x) => x.id === s.id ? { ...x, t: value } : x))} className="bg-transparent w-full text-right outline-none text-slate-700 text-xs" />
                   </td>
                   <td className="py-0.5">
-                    <input type="number" step="1" min={1} value={s.qty ?? 1} onChange={(e) => setStocks(stocks.map((x) => x.id === s.id ? { ...x, qty: parseInt(e.target.value) || 1 } : x))} className="bg-transparent w-full text-right outline-none text-slate-700 text-xs" />
+                    <input aria-label={`Quantity for ${s.name}`} type="number" step="1" min={1} value={s.qty ?? 1} onChange={(e) => setStocks(stocks.map((x) => x.id === s.id ? { ...x, qty: parseInt(e.target.value) || 1 } : x))} className="bg-transparent w-full text-right outline-none text-slate-700 text-xs" />
                   </td>
                   {showAdv && (
                     <td className="py-0.5 pl-1">
-                      <select value={s.mat} onChange={(e) => setStocks(stocks.map((x) => x.id === s.id ? { ...x, mat: e.target.value } : x))} className="bg-transparent outline-none text-slate-700">
+                      <select aria-label={`Material for ${s.name}`} value={s.mat} onChange={(e) => setStocks(stocks.map((x) => x.id === s.id ? { ...x, mat: e.target.value } : x))} className="w-full bg-transparent outline-none text-slate-700">
                         {MATERIALS.map((m) => <option key={m}>{m}</option>)}
                       </select>
                     </td>
                   )}
                   <td className="py-0.5 text-right">
-                    <button onClick={() => removeStock(s.id)} className="text-slate-300 hover:text-red-500">×</button>
+                    <button aria-label={`Remove ${s.name}`} onClick={() => removeStock(s.id)} className="text-slate-300 hover:text-red-500">×</button>
                   </td>
                 </tr>
               ))}
@@ -2356,14 +2357,15 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
               )}
             </tbody>
           </table>
+          </div>
         </div>
 
         {/* Parts */}
-        <details open className="group order-1 border-b border-[var(--line)]">
+        <details className="group order-2 border-b border-[var(--line)]">
           <summary className="flex cursor-pointer list-none items-center justify-between px-4 py-2.5 [&::-webkit-details-marker]:hidden">
             <div>
               <h2 className="text-xs font-semibold text-[var(--ink)]">Parts to cut</h2>
-              <p className="text-[10px] text-[var(--muted)]">{totalPartCount || 'No'} part{totalPartCount === 1 ? '' : 's'}</p>
+              <p className="text-[11px] text-[var(--muted)]">{totalPartCount || 'No'} part{totalPartCount === 1 ? '' : 's'}</p>
             </div>
             <svg className="h-3.5 w-3.5 text-[var(--muted)] transition-transform group-open:rotate-180" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
               <path d="m4 6 4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
@@ -2372,8 +2374,9 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
           <div className="space-y-2 border-t border-[var(--line)] px-4 py-2.5">
             <div className="flex justify-end gap-1">
               <Link
+                onClick={followProjectLink}
                 href={`/projects/${id}/step`}
-                className="rounded px-2 py-1 text-[10px] font-medium text-[var(--accent-dark)] hover:bg-[var(--accent-soft)]"
+                className="rounded px-2 py-1 text-[11px] font-medium text-[var(--accent-dark)] hover:bg-[var(--accent-soft)]"
               >
                 Import STEP
               </Link>
@@ -2391,7 +2394,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
                     mat: '',
                   },
                 ])}
-                className="rounded px-2 py-1 text-[10px] font-medium text-[var(--foreground)] hover:bg-black/[0.04]"
+                className="rounded px-2 py-1 text-[11px] font-medium text-[var(--foreground)] hover:bg-black/[0.04]"
               >
                 + Manual
               </button>
@@ -2413,14 +2416,14 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
         {/* Optimize */}
         <div className="order-4 border-b border-[var(--line)] bg-white px-4 py-3 xl:sticky xl:bottom-0">
           <button
-            onClick={() => handleOptimize(false)}
-            disabled={!canOptimize}
+            onClick={() => busy ? cancel() : handleOptimize(false)}
+            disabled={!canOptimize && !busy}
             className="flex w-full items-center gap-2 rounded-md bg-[var(--accent)] px-3 py-2 text-xs font-semibold text-white hover:bg-[var(--accent-dark)] disabled:cursor-not-allowed disabled:opacity-35"
           >
             <svg className="h-4 w-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
               <path d="M4 5h7v6H4zM13 5h7v3h-7zM13 10h7v9h-7zM4 13h7v6H4z" strokeLinejoin="round" />
             </svg>
-            {result ? 'Optimize again' : 'Create cut layout'}
+            {busy ? 'Cancel optimization' : result ? 'Optimize again' : 'Create cut layout'}
             <span className="ml-auto">→</span>
           </button>
           {stats && (
@@ -2429,8 +2432,8 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
               {stats.unplaced > 0 && <span className="text-red-500"> · {stats.unplaced} unplaced</span>}
             </div>
           )}
-          {!canOptimize && (
-            <p className="mt-2 text-center text-[10px] text-[var(--muted)]">Add at least one part and one stock sheet.</p>
+          {!canOptimize && !inputError && (
+            <p className="mt-2 text-center text-[11px] text-[var(--muted)]">Add at least one part and one stock sheet.</p>
           )}
         </div>
 
@@ -2440,9 +2443,9 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
             <div className="flex justify-between items-center">
               <div>
                 <h2 className="text-xs font-semibold text-[var(--ink)]">Shop output</h2>
-                <p className="mt-0.5 text-[10px] text-[var(--muted)]">Download plans or CNC-ready files.</p>
+                <p className="mt-0.5 text-[11px] text-[var(--muted)]">Print plans or export geometry for CAM.</p>
               </div>
-              <span className="text-[10px] font-medium text-[var(--muted)]">{result.sheets.reduce((acc, s) => acc + s.cuts.length, 0)} cuts</span>
+              <span className="text-[11px] font-medium text-[var(--muted)]">{result.sheets.reduce((acc, s) => acc + s.cuts.length, 0)} cuts</span>
             </div>
             <details className="group border-y border-[var(--line)]">
               <summary className="flex cursor-pointer list-none items-center justify-between py-2 text-xs font-medium text-[var(--foreground)] [&::-webkit-details-marker]:hidden">
@@ -2451,7 +2454,8 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
               </summary>
               <div className="space-y-3 border-t border-[var(--line)] py-2.5">
               {result.sheets.map((sheet, i) => {
-                const canExportSheet = Boolean(buildSheetContext(i)?.payload);
+                const context = buildSheetContext(i);
+                const canExportSheet = Boolean(context?.payload);
                 return (
                   <div key={i}>
                     <div className="mb-1 flex items-center justify-between text-xs text-[var(--muted)]">
@@ -2492,7 +2496,7 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
                         </tr>
                       </thead>
                       <tbody>
-                        {sheet.cuts
+                        {context?.numberedCuts
                           .map((c, origIdx) => ({ ...c, origIdx }))
                           .sort((a, b) => (b.pw * b.ph) - (a.pw * a.ph))
                           .map((c, j) => {
@@ -2545,32 +2549,37 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
             )}
             </details>
 
-            <div className="grid grid-cols-3 gap-1">
-              <button onClick={downloadPDF} className="rounded border border-[var(--line)] px-2 py-1.5 text-[11px] font-medium text-[var(--foreground)] hover:bg-black/[0.03]">PDF</button>
+            <fieldset disabled={hasConflicts || busy} className="grid grid-cols-3 gap-1 disabled:opacity-40">
+              <button disabled={missingGeometry} onClick={downloadPDF} className="rounded border border-[var(--line)] px-2 py-1.5 text-[11px] font-medium text-[var(--foreground)] hover:bg-black/[0.03]">PDF</button>
               <button onClick={downloadCutListCSV} className="rounded border border-[var(--line)] px-2 py-1.5 text-[11px] font-medium text-[var(--foreground)] hover:bg-black/[0.03]">CSV</button>
               <button onClick={downloadLayoutSVG} className="rounded border border-[var(--line)] px-2 py-1.5 text-[11px] font-medium text-[var(--foreground)] hover:bg-black/[0.03]">SVG</button>
               <button
                 onClick={() => downloadAllSheetDxfs()}
-                disabled={exportingSheetDxfs || exportableSheetIndices.length === 0}
+                disabled={exportingSheetDxfs || missingGeometry || exportableSheetIndices.length === 0}
                 className="col-span-3 rounded border border-[var(--line)] px-2 py-1.5 text-[11px] font-medium text-[var(--foreground)] hover:bg-black/[0.03] disabled:opacity-40"
               >
                 {exportingSheetDxfs ? 'Preparing DXFs…' : 'Download all sheet DXFs'}
               </button>
               <button
                 onClick={() => downloadAllSheetDxfs('vcarve')}
-                disabled={exportingVcarveDxfs || exportableSheetIndices.length === 0}
+                disabled={exportingVcarveDxfs || missingGeometry || exportableSheetIndices.length === 0}
                 className="col-span-3 rounded border border-amber-200 px-2 py-1.5 text-[11px] font-medium text-amber-800 hover:bg-amber-50 disabled:opacity-40"
               >
                 {exportingVcarveDxfs ? 'Preparing VCarve DXFs…' : 'Download VCarve DXFs'}
               </button>
-            </div>
+            </fieldset>
           </div>
         )}
       </aside>
 
       {/* ── RIGHT PANEL — Interactive Layout Editor ──────────────────────────── */}
       <section className="min-h-[520px] min-w-0 flex-1 overflow-auto bg-[#f3f3f0] xl:min-h-0 xl:p-3">
-        {!result ? (
+        {busy ? (
+          <div className="flex h-full min-h-64 flex-col items-center justify-center gap-3" role="status">
+            <p className="text-sm font-medium">Arranging {totalPartCount} parts…</p>
+            <button className="app-button-secondary" onClick={cancel}>Cancel</button>
+          </div>
+        ) : !result ? (
           <div className="flex h-full min-h-[480px] items-center justify-center">
             <div className="max-w-sm px-6 text-center">
               <div className="mx-auto mb-3 flex h-9 w-9 items-center justify-center text-[var(--muted)]">
@@ -2594,6 +2603,9 @@ export default function ProjectPage({ params }: { params: Promise<{ id: string }
           </div>
         ) : (
           <LayoutEditor
+            units={units}
+            kerf={kerf}
+            margin={padding}
             result={result}
             overrides={overrides}
             selectedKeys={selectedKeys}

@@ -9,14 +9,18 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "npm run test:optimizer && npm run test:parts && npm run test:layout-units",
+    "test": "npm run test:optimizer && npm run test:parts && npm run test:layout-units && npm run test:plan && npm run test:step && npm run test:canvas && npm run test:calculators",
     "test:layout-units": "tsx --tsconfig tsconfig.json src/features/cut-planning/domain/units.test.ts",
     "test:optimizer": "tsx --tsconfig tsconfig.json src/lib/cut-optimizer.test.ts",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "node scripts/migrate.mjs",
     "db:seed:demo": "tsx --tsconfig tsconfig.json scripts/seed-demo.ts",
     "test:db": "tsx --tsconfig tsconfig.json src/db/postgres.test.ts",
-    "test:parts": "tsx --tsconfig tsconfig.json src/features/cut-lists/domain/parts.test.ts"
+    "test:parts": "tsx --tsconfig tsconfig.json src/features/cut-lists/domain/parts.test.ts",
+    "test:plan": "tsx --tsconfig tsconfig.json src/features/cut-planning/domain/plan.test.ts",
+    "test:step": "tsx --tsconfig tsconfig.json src/features/cad-import/domain/step.test.ts",
+    "test:canvas": "tsx --tsconfig tsconfig.json src/components/canvas/layout.test.ts",
+    "test:calculators": "tsx --tsconfig tsconfig.json src/lib/fraction-utils.test.ts"
   },
   "dependencies": {
     "@next/env": "^16.2.12",
@@ -24,13 +28,11 @@
     "drizzle-orm": "^0.45.2",
     "jspdf": "^4.2.1",
     "jszip": "^3.10.1",
-    "konva": "^10.2.3",
     "maxrects-packer": "^2.7.3",
     "next": "16.2.12",
     "postgres": "^3.4.9",
     "react": "19.2.8",
     "react-dom": "19.2.8",
-    "react-konva": "^19.2.3",
     "three": "^0.183.2"
   },
   "devDependencies": {

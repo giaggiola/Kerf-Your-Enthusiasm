@@ -2,6 +2,7 @@ import { and, eq } from 'drizzle-orm';
 import { db } from '@/db';
 import { projects, stocks, cuts, projectStepFiles } from '@/db/schema';
 import { dedupeStepCuts } from './projects';
+import type { SavedPlan } from '@/features/cut-planning/domain/plan';
 import type { ManualOverrides, UnitSystem } from '@/types';
 
 type Dimensions = {
@@ -30,6 +31,7 @@ export type ProjectInput = {
   kerf?: number;
   groupMultipliers?: Record<string, number>;
   layoutOverrides?: ManualOverrides;
+  planInches?: SavedPlan;
   layoutExcludedKeys?: string[];
   layoutPadding?: number;
   layoutHasActive?: boolean;
@@ -85,7 +87,9 @@ export async function writeProject(userId: string, input: ProjectInput, id?: str
     kerf: input.kerf,
     units: input.units,
     groupMultipliers: JSON.stringify(input.groupMultipliers),
-    layoutOverrides: JSON.stringify(input.layoutOverrides),
+    layoutOverrides: JSON.stringify(input.planInches && input.layoutHasActive
+      ? { version: 1, overrides: input.layoutOverrides ?? {}, planInches: input.planInches }
+      : input.layoutOverrides),
     layoutExcludedKeys: JSON.stringify(input.layoutExcludedKeys),
     layoutPadding: input.layoutPadding,
     layoutHasActive: input.layoutHasActive,

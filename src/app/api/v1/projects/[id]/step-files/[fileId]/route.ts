@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { and, count, eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 
 import { db } from '@/db';
 import { cuts, projectStepFiles, projects } from '@/db/schema';
@@ -63,6 +63,7 @@ export async function PATCH(
     .where(eq(projectStepFiles.id, fileId))
     .returning();
 
+  if (!updated) return NextResponse.json({ error: 'File not found' }, { status: 404 });
   return NextResponse.json(updated);
 }
 
@@ -74,33 +75,30 @@ export async function DELETE(
   if (!session) return unauthorized();
   const { id, fileId } = await params;
 
-  const owned = await getOwnedStepFile(id, fileId, session.user.id);
-  if (!owned) {
-    return NextResponse.json({ error: 'Not found' }, { status: 404 });
+  // Use the same project lock as cut import and layout replacement.
+  const result = await db.transaction(async tx => {
+    const [owned] = await tx.select().from(projects)
+      .where(and(eq(projects.id, id), eq(projects.userId, session.user.id))).for('update');
+    if (!owned) return { status: 404 } as const;
+    const referenced = await tx.query.cuts.findFirst({
+      where: and(eq(cuts.projectId, id), eq(cuts.stepFileId, fileId)),
+      columns: { id: true },
+    });
+    if (referenced) return { status: 409 } as const;
+    const [file] = await tx.delete(projectStepFiles)
+      .where(and(eq(projectStepFiles.id, fileId), eq(projectStepFiles.projectId, id))).returning();
+    if (!file) return { status: 404 } as const;
+    if (owned.stepActiveFileId === fileId) {
+      await tx.update(projects).set({ stepActiveFileId: null }).where(eq(projects.id, id));
+    }
+    return { status: 204, storagePath: file.storagePath } as const;
+  });
+  if (result.status !== 204) {
+    const detail = result.status === 409 ? 'This STEP file is still referenced by parts in the project.' : 'File not found';
+    return NextResponse.json({ detail }, { status: result.status });
   }
 
-  const [{ total }] = await db
-    .select({ total: count() })
-    .from(cuts)
-    .where(and(eq(cuts.projectId, id), eq(cuts.stepFileId, fileId)));
-
-  if ((total ?? 0) > 0) {
-    return NextResponse.json(
-      { detail: 'This STEP file is still referenced by cuts in the project.' },
-      { status: 409 }
-    );
-  }
-
-  await db.delete(projectStepFiles).where(eq(projectStepFiles.id, fileId));
-  await deletePersistedProjectStepFile(owned.stepFile.storagePath);
   clearCachedStepSession(fileId);
-
-  if (owned.project.stepActiveFileId === fileId) {
-    await db
-      .update(projects)
-      .set({ stepActiveFileId: null, updatedAt: new Date() })
-      .where(eq(projects.id, id));
-  }
-
+  await deletePersistedProjectStepFile(result.storagePath);
   return new NextResponse(null, { status: 204 });
 }

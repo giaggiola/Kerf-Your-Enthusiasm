@@ -76,6 +76,9 @@ export function dedupeStepCuts<T extends StepCutRef>(projectCuts: T[]): T[] {
 }
 
 export async function serializeProjectDetail(project: ProjectDetailRecord) {
+  // Legacy projects saved only a map of overrides. The versioned form also
+  // stores the solver's base sheet positions in the canvas's native inches.
+  const layout = parseJsonColumn<Record<string, unknown>>(project.layoutOverrides, {});
   const serializedStepFiles = await Promise.all(
     [...(project.stepFiles ?? [])]
       .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0))
@@ -102,7 +105,8 @@ export async function serializeProjectDetail(project: ProjectDetailRecord) {
   return {
     ...project,
     cuts: dedupeStepCuts(project.cuts),
-    layoutOverrides: parseJsonColumn<Record<string, unknown>>(project.layoutOverrides, {}),
+    layoutOverrides: layout?.version === 1 ? layout.overrides : layout,
+    planInches: layout?.version === 1 ? layout.planInches : undefined,
     layoutExcludedKeys: parseJsonColumn<string[]>(project.layoutExcludedKeys, []),
     layoutPadding: project.layoutPadding ?? 0.5,
     layoutHasActive: project.layoutHasActive ?? false,

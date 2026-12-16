@@ -62,3 +62,7 @@ export const PHI = 1.618;
 
 /** Maximum number of individual parts per interactive layout, including assembly copies. */
 export const MAX_LAYOUT_PARTS = 5000;
+
+export function stockMaterial(name: string): Material {
+  return MATERIALS.find(material => name.includes(material)) ?? 'Plywood';
+}

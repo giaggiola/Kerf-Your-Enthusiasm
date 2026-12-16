@@ -1,5 +1,6 @@
 import type {
   Sheet,
+  Cut,
   PlacedCut,
   ManualOverrides,
   PinnedPlacement,
@@ -77,41 +78,49 @@ export function buildMergedSheet(
 /** AABB overlap test between two placed cuts.
  *  A small epsilon prevents floating-point rounding from producing false conflicts
  *  on cuts that are exactly adjacent (touching but not overlapping). */
-export function partsOverlap(a: PlacedCut, b: PlacedCut, eps = 1e-6): boolean {
+export function partsOverlap(a: PlacedCut, b: PlacedCut, eps = 1e-6, kerf = 0): boolean {
   return (
-    a.x < b.x + b.pw - eps &&
-    a.x + a.pw > b.x + eps &&
-    a.y < b.y + b.ph - eps &&
-    a.y + a.ph > b.y + eps
+    a.x < b.x + b.pw + kerf - eps &&
+    a.x + a.pw + kerf > b.x + eps &&
+    a.y < b.y + b.ph + kerf - eps &&
+    a.y + a.ph + kerf > b.y + eps
   );
 }
 
 /** Returns true if the part extends outside the sheet bounds.
  *  eps prevents FP rounding (e.g. x+pw = 48.0000000001) from triggering false conflicts. */
-export function isOutOfBounds(part: PlacedCut, sheet: Sheet, eps = 1e-6): boolean {
+export function isOutOfBounds(part: PlacedCut, sheet: Sheet, eps = 1e-6, margin = 0): boolean {
   return (
-    part.x < -eps ||
-    part.y < -eps ||
-    part.x + part.pw > sheet.w + eps ||
-    part.y + part.ph > sheet.l + eps
+    ![part.x, part.y, part.pw, part.ph].every(Number.isFinite) ||
+    part.x < margin - eps ||
+    part.y < margin - eps ||
+    part.x + part.pw > sheet.w - margin + eps ||
+    part.y + part.ph > sheet.l - margin + eps
   );
+}
+
+export function stockCompatible(sheet: Pick<Sheet, 'mat' | 't'>, part: Cut) {
+  return (!sheet.mat || !part.mat || sheet.mat === part.mat) &&
+    (!sheet.t || !part.t || Math.abs(sheet.t - part.t) < 0.001);
 }
 
 /**
  * Find all parts with conflicts (overlaps or out-of-bounds) on a merged sheet.
  */
-export function findConflicts(mergedCuts: PlacedCut[], sheet: Sheet): Set<PartInstanceKey> {
+export function findConflicts(mergedCuts: PlacedCut[], sheet: Sheet, kerf = 0, margin = 0): Set<PartInstanceKey> {
   const conflicts = new Set<PartInstanceKey>();
 
   for (let i = 0; i < mergedCuts.length; i++) {
     const a = mergedCuts[i];
-    if (isOutOfBounds(a, sheet)) {
+    if (isOutOfBounds(a, sheet, 1e-6, margin) || !stockCompatible(sheet, a)) {
       conflicts.add(a.instanceKey);
-      continue;
     }
     for (let j = i + 1; j < mergedCuts.length; j++) {
       const b = mergedCuts[j];
-      if (partsOverlap(a, b)) {
+      // Two manual moves onto unspecified stock must still agree with each other.
+      if (partsOverlap(a, b, 1e-6, kerf) ||
+          (!sheet.mat && a.mat && b.mat && a.mat !== b.mat) ||
+          (!sheet.t && a.t && b.t && Math.abs(a.t - b.t) >= 0.001)) {
         conflicts.add(a.instanceKey);
         conflicts.add(b.instanceKey);
       }
@@ -187,4 +196,20 @@ export function buildSheetAssignments(
 /** Compute used area for a set of placed cuts. */
 export function computeUsedArea(cuts: PlacedCut[]): number {
   return cuts.reduce((sum, c) => sum + c.pw * c.ph, 0);
+}
+
+/** A constrained solve may compact gaps in sheet numbers. Only surviving
+ * assignments and pins follow their instance into the newly computed plan. */
+export function remapConstraints(plan: OptimizationResult, overrides: ManualOverrides) {
+  const next: ManualOverrides = {};
+  plan.sheets.forEach((sheet, sheetIndex) => {
+    for (const cut of sheet.cuts) {
+      const old = overrides[cut.instanceKey];
+      if (old?.sheetIndex === undefined) continue;
+      next[cut.instanceKey] = old.pinned
+        ? { pinned: true, sheetIndex, rot: cut.rot, x: cut.x, y: cut.y }
+        : { pinned: false, sheetIndex };
+    }
+  });
+  return next;
 }

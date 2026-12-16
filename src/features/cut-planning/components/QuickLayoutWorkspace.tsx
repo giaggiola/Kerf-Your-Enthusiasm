@@ -10,19 +10,15 @@ import { createId } from '@/lib/id';
 import { makeInstanceKey } from '@/lib/instance-key';
 import { calculateStats } from '@/lib/cut-optimizer';
 import { STOCK_PRESETS, MATERIALS, KERF_PRESETS, CUT_COLORS, stockMaterial } from '@/lib/constants';
-import { csvCell, svgText } from '@/lib/export-text';
-import type { Stock, Cut, OptimizationResult, UnitSystem, Sheet, StockPreset } from '@/types';
+import { format, layoutSvg, sheetTitle } from '../domain/layout-svg';
+import { csvCell } from '@/lib/export-text';
+import type { Stock, Cut, OptimizationResult, UnitSystem, StockPreset } from '@/types';
 import { dimensionsFromLayout, layoutDimension } from '../domain/units';
 import { checkInputs, savePlan } from '../domain/plan';
 import { useOptimizer } from '../domain/useOptimizer';
 
 const inputStyle = 'app-input min-w-0 w-full text-sm tabular-nums focus-visible:outline-offset-1';
 const smallButton = 'text-xs underline underline-offset-4 disabled:opacity-40';
-
-function format(inches: number, units: UnitSystem): string {
-  if (!Number.isFinite(inches)) return '';
-  return String(Number(layoutDimension(inches, 'in', units).toFixed(units === 'mm' ? 3 : 5)));
-}
 
 function NumberField({ label, value, units, allowZero = false, onChange }: {
   label: string; value: number; units?: UnitSystem; allowZero?: boolean; onChange: (n: number) => void;
@@ -153,47 +149,6 @@ function exportCSV(result: OptimizationResult, units: UnitSystem) {
   download('cut-list.csv', rows.map(row => row.map(csvCell).join(',')).join('\r\n'), 'text/csv;charset=utf-8');
 }
 
-function sheetTitle(sheet: Sheet, index: number, units: UnitSystem) {
-  return 'Sheet ' + (index + 1) + ' · ' + sheet.name + ' · ' + format(sheet.w, units) + ' × ' + format(sheet.l, units) + ' ' + units;
-}
-
-function exportSVG(result: OptimizationResult, units: UnitSystem) {
-  const maxDimension = Math.max(...result.sheets.map(s => Math.max(s.w, s.l)));
-  const scale = 720 / maxDimension;
-  const height = result.sheets.reduce((sum, s) => sum + s.l * scale + 100, 40);
-  const svg = ['<svg xmlns="http://www.w3.org/2000/svg" width="820" height="' + height + '" font-family="sans-serif">'];
-  let offset = 0;
-  result.sheets.forEach((sheet, index) => {
-    svg.push('<g transform="translate(60 ' + (offset + 80) + ')">',
-      '<text y="-40" font-size="16">' + svgText(sheetTitle(sheet, index, units)) + '</text>');
-    const tick = Math.max(units === 'mm' ? 250 / 25.4 : 12, maxDimension / 12);
-    for (let n = 0; n * tick <= sheet.w && n <= 12; ++n) {
-      const x = n * tick * scale;
-      svg.push('<path stroke="#888" d="M' + x + ' -7v7"/><text text-anchor="middle" x="' + x +
-        '" y="-12" font-size="11">' + format(n * tick, units) + '</text>');
-    }
-    for (let n = 0; n * tick <= sheet.l && n <= 12; ++n) {
-      const y = n * tick * scale;
-      svg.push('<path stroke="#888" d="M-7 ' + y + 'h7"/><text text-anchor="end" x="-12" y="' +
-        (y + 4) + '" font-size="11">' + format(n * tick, units) + '</text>');
-    }
-    svg.push('<rect width="' + sheet.w * scale + '" height="' + sheet.l * scale + '" fill="#fafafa" stroke="#333"/>');
-    sheet.cuts.forEach((c, i) => {
-      const width = c.pw * scale;
-      const height = c.ph * scale;
-      const label = c.label + ' · ' + format(c.l, units) + ' × ' + format(c.w, units) + (c.rot ? ' (R)' : '');
-      svg.push('<g transform="translate(' + (c.x * scale) + ' ' + (c.y * scale) + ')">',
-        '<title>' + svgText(label) + '</title><rect width="' + width + '" height="' + height +
-          '" fill="' + CUT_COLORS[i % CUT_COLORS.length] + '" fill-opacity=".48" stroke="#333"/>',
-        '<text x="' + (width / 2) + '" y="' + (height / 2) + '" text-anchor="middle" font-size="' +
-          Math.min(15, width / label.length * 1.4, height / 2) + '">' + svgText(label) + '</text></g>');
-    });
-    svg.push('</g>');
-    offset += sheet.l * scale + 100;
-  });
-  download('cut-layout.svg', svg.join('') + '</svg>', 'image/svg+xml');
-}
-
 async function exportPDF(result: OptimizationResult, units: UnitSystem) {
   const { jsPDF } = await import('jspdf');
   const pdf = new jsPDF({ orientation: 'portrait', unit: 'pt', format: 'letter' });
@@ -292,7 +247,10 @@ function Results({ result, units, showLabels }: {
           finally { setPdfBusy(false); }
         }}>{pdfBusy ? 'Preparing PDF…' : '↓ PDF'}</button>
         <button className={smallButton} onClick={() => exportCSV(result, units)}>↓ CSV</button>
-        {sheet && <button className={smallButton} onClick={() => exportSVG(result, units)}>↓ SVG</button>}
+        {sheet && <button className={smallButton} onClick={() => {
+          const svg = layoutSvg(result.sheets, units);
+          if (svg) download('cut-layout.svg', svg, 'image/svg+xml');
+        }}>↓ SVG</button>}
       </div>
       {pdfError && <p className="text-sm text-red-700" role="alert">Couldn’t create the PDF. Try again or download the CSV.</p>}
     </div>
@@ -543,14 +501,14 @@ export default function QuickLayoutWorkspace() {
               <label className="min-w-0">Sheet margin ({units})
                 <NumberField key={marginPreset} units={units} allowZero value={margin} label="Sheet margin" onChange={setMargin} />
               </label>
-              <div className="flex flex-wrap gap-1.5">
+              <div className="flex flex-wrap items-start gap-1.5">
                 {KERF_PRESETS.map(k => <button type="button" key={k.value}
                   className="border border-[var(--line)] px-2 py-1 text-xs aria-pressed:bg-black aria-pressed:text-white"
                   aria-pressed={kerf === k.value} onClick={() => { setKerf(k.value); setKerfPreset(v => v + 1); }}>
                   {units === 'in' ? k.label : format(k.value, units)}
                 </button>)}
               </div>
-              <div className="flex flex-wrap gap-1.5">
+              <div className="flex flex-wrap items-start gap-1.5">
                 {[0, 0.25, 0.5, 0.75, 1].map(p => <button type="button" key={p}
                   className="border border-[var(--line)] px-2 py-1 text-xs aria-pressed:bg-black aria-pressed:text-white"
                   aria-pressed={margin === p} onClick={() => { setMargin(p); setMarginPreset(v => v + 1); }}>

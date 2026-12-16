@@ -11,10 +11,13 @@ export async function POST(
   if (!session) return unauthorized();
 
   const { sessionId } = await params;
-  const body = await request.json();
+  const body = await request.json().catch(() => null);
+  if (request.signal.aborted) return new Response(null, { status: 499 });
+  if (!body) return Response.json({ detail: 'Missing preview request.' }, { status: 400 });
   try {
     const upstream = await stepFetch(session.user.id, `/preview`, {
       method: 'POST',
+      signal: request.signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...body, session_id: sessionId }),
     });
