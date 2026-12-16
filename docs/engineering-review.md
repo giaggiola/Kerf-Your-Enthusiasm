@@ -50,6 +50,12 @@ The seeded sample contains 1,000 jobs of 16–50 pieces, with widths of 5–29 i
 
 A second workload packs 1,200 identical 10-inch squares on 48 × 96 inch stock. Both versions consumed 34 sheets. One local Node 22 run measured **510 ms before and 5 ms after** (median of three runs, rounded). Identical pieces benefit especially from reuse. Timings vary with the machine, input and process warm-up.
 
+## Dependencies and rollout
+
+The initial production dependency audit reported 16 findings, including two critical and six high. The tested update moves Next.js to 16.5.2 and Better Auth to 1.7.30. After a clean install, `npm audit --omit=dev` reported four moderate findings in the Drizzle Kit and esbuild tooling chain. Recheck this when updating Drizzle Kit. The development login smoke test covered account creation, reuse and a rejected cross-origin request.
+
+Before deploying, provide the web service with its production `DATABASE_URL`, session secret, allowed accounts and a persistent STEP volume. The startup script applies PostgreSQL migrations. Older SQLite files require separate migration planning. An empty database has no sign-in accounts while registration is closed. Verify the web homepage, database-backed login and backend `/health` separately after deploying.
+
 ## Verification
 
 - `npm test` covers optimizer invariants, parts, unit conversion, persistence of plans, STEP selection, the sheet editor and calculators. Run `npm run lint` and `npm run build` for the full frontend checks.

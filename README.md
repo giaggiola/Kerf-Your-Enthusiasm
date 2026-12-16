@@ -45,7 +45,7 @@ Eight shop-math tools for mid-project moments:
 Use Node.js 20.19+ and a PostgreSQL database managed by Coolify.
 
 ```bash
-git clone https://github.com/nmacchitella/Kerf-Your-Enthusiasm.git
+git clone https://github.com/giaggiola/Kerf-Your-Enthusiasm.git
 cd Kerf-Your-Enthusiasm
 npm ci
 cp .env.example .env.local
