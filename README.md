@@ -11,10 +11,10 @@ I like to build things — apps, but also actual things. Furniture, shelves, the
 ## What It Does
 
 ### Cut List Optimizer
-The main thing. Tell it what sheets you have and what pieces you need — it figures out how to cut everything with the least waste.
+Tell it what stock you have and what pieces you need. It searches for a low-waste rectangular layout. See the [engineering review](docs/engineering-review.md) for before-and-after layouts, reproducible benchmarks and known limitations.
 
-- Tries multiple algorithms (guillotine packing, shelf packing, branch & bound) and picks the best layout
-- Accounts for blade kerf and sheet padding
+- Compares guillotine, shelf and MaxRects strategies in a cancellable worker, with bounded search on small jobs
+- Separates blade kerf between parts from the margin around each sheet. Supports up to 5,000 pieces per layout after group multipliers
 - Material matching: constrain parts to specific stock materials (Plywood, MDF, Baltic Birch, etc.)
 - Thickness matching: parts snap to stock of the right thickness, or leave it as "any"
 - Groups: bundle related parts together with a quantity multiplier (e.g. "make 4 of this cabinet carcass")
@@ -45,7 +45,7 @@ Eight shop-math tools for mid-project moments:
 Use Node.js 20.19+ and a PostgreSQL database managed by Coolify.
 
 ```bash
-git clone https://github.com/giaggiola/Kerf-Your-Enthusiasm.git
+git clone https://github.com/nmacchitella/Kerf-Your-Enthusiasm.git
 cd Kerf-Your-Enthusiasm
 npm ci
 cp .env.example .env.local
@@ -151,7 +151,10 @@ npm run dev:all
 
 The frontend runs on port 3000 and the backend on port 8001. Set
 `FASTAPI_URL=http://127.0.0.1:8001` in `.env.local`. You can also run
-`npm run dev` and `npm run dev:backend` separately.
+`npm run dev` and `npm run dev:backend` separately. Keep the backend private. Next.js
+sets `X-Kerf-User` from the signed-in session. Deploy both services together.
+Working copies expire after 24 hours. Saved projects restore them from the
+original STEP files in `STEP_STORAGE_DIR`.
 
 ## Docker and Coolify
 
@@ -204,10 +207,10 @@ feature; its adapters preserve existing project storage units. Switching the
 unit display does not rescale the underlying parts. Imported dimensions remain
 linked to the selected CAD face.
 
-The existing layout canvas works in inches internally. Its persistence adapters
-convert dimensions, kerf, padding, and saved positions to and from the project's
-storage units. Display units are a browser preference; they never relabel stored
-numbers. Project bundles identify the unit used by their numeric payload.
+The layout engine works in inches internally. It saves base positions as
+`planInches` within versioned layout JSON. Dimensions, kerf, sheet margin and
+manual overrides use project storage units. Display units are a browser
+preference. Switching them leaves the physical dimensions unchanged.
 
 Save writes parts in a PostgreSQL transaction and rejects an outdated revision.
 Drafts stay in browser storage across navigation and reloads. On a conflict,
@@ -216,8 +219,10 @@ invalidates the existing layout. Grain constraints, the stock editor redesign,
 and ordered saw operations are subsequent slices described in
 [the workflow recommendation](docs/cut-list-flow-recommendation.md).
 
-Run `npm run test:parts` for dimension conversion, identity, and validation
-regressions. `npm test` runs these along with the existing optimizer tests.
+Run `npm test` for optimizer, parts, layout, CAD selection and calculator
+regressions. Run `npm run benchmark:optimizer` for the seeded comparison.
+Install `backend/requirements-dev.txt` and run `python -m pytest -q` from
+`backend` for the projection and STEP service tests.
 
 ## Tech Stack
 

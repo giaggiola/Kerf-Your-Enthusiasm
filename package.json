@@ -20,7 +20,8 @@
     "test:plan": "tsx --tsconfig tsconfig.json src/features/cut-planning/domain/plan.test.ts",
     "test:step": "tsx --tsconfig tsconfig.json src/features/cad-import/domain/step.test.ts",
     "test:canvas": "tsx --tsconfig tsconfig.json src/components/canvas/layout.test.ts",
-    "test:calculators": "tsx --tsconfig tsconfig.json src/lib/fraction-utils.test.ts"
+    "test:calculators": "tsx --tsconfig tsconfig.json src/lib/fraction-utils.test.ts",
+    "benchmark:optimizer": "tsx --tsconfig tsconfig.json scripts/benchmark-optimizer.ts"
   },
   "dependencies": {
     "@next/env": "^16.2.12",
