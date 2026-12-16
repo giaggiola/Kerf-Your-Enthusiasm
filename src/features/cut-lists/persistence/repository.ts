@@ -16,13 +16,16 @@ export interface ProjectRecord {
 }
 
 export async function readResponse<T>(response: Response): Promise<T> {
-  const data = await response.json().catch(() => ({}));
+  const data = await response.json().catch(() => null);
   if (!response.ok)
     throw new Error(
       response.status === 401
         ? 'Your session has ended. Log in again to save your work.'
-        : data.error || 'Could not save your changes. Please try again.',
+        : data?.error || 'Could not reach your cut lists. Please try again.',
     );
+  if (!data || typeof data !== 'object') {
+    throw new Error('Unexpected response. Please try again.');
+  }
   return data as T;
 }
 
@@ -40,7 +43,7 @@ export function documentFromProject(project: ProjectRecord): PartsDocument {
 
 export async function fetchProject(id: string, signal?: AbortSignal) {
   return readResponse<ProjectRecord>(
-    await fetch(`/api/v1/projects/${id}`, { signal }),
+    await fetch(`/api/v1/projects/${id}?view=parts`, { signal }),
   );
 }
 
@@ -65,7 +68,7 @@ export async function createCutList(document: PartsDocument) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        name: document.name,
+        name: document.name.trim(),
         units: 'in',
         stocks: [],
         cuts: document.parts.map((part) => partToStorage(part, 'in')),

@@ -1,12 +1,13 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState, useTransition } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
 import { useSession } from '@/lib/auth-client';
 import { useLocalStorage } from '@/hooks/useLocalStorage';
 import type { UnitSystem } from '@/types';
-import { partToStorage, type Part } from '../domain/parts';
+import { MAX_LAYOUT_PARTS } from '@/lib/constants';
+import { partToStorage, sourceQuery, type Part } from '../domain/parts';
 import { usePartsDocument } from '../persistence/usePartsDocument';
 import { PartEditor } from './PartEditor';
 import { PartsTable } from './PartsTable';
@@ -21,6 +22,17 @@ export function PartsWorkspace({ id }: { id?: string }) {
   );
   const [editor, setEditor] = useState<Part | null>(null);
   const [tableBlocked, setTableBlocked] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [navigating, startTransition] = useTransition();
+  const busy = state.saving || navigating;
+  const blocked = busy || isPending || tableBlocked;
+  const unsaved = state.dirty || tableBlocked || editing;
+  useEffect(() => {
+    if (!unsaved) return;
+    const beforeUnload = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener('beforeunload', beforeUnload);
+    return () => window.removeEventListener('beforeunload', beforeUnload);
+  }, [unsaved]);
   const [removed, setRemoved] = useState<{ part: Part; index: number } | null>(
     null,
   );
@@ -33,8 +45,13 @@ export function PartsWorkspace({ id }: { id?: string }) {
     destination: 'parts' | 'step' | 'layout',
     source?: Part['source'],
   ) {
+    if (blocked) return;
     if (!session) {
-      if (destination === 'layout') {
+      if (!id && destination === 'layout') {
+        if (count > MAX_LAYOUT_PARTS) {
+          state.setError(`Split this cut list into layouts of up to ${MAX_LAYOUT_PARTS} pieces.`);
+          return;
+        }
         try {
           localStorage.setItem(
             'kerf-your-enthusiasm-cuts',
@@ -45,26 +62,32 @@ export function PartsWorkspace({ id }: { id?: string }) {
               })),
             ),
           );
-          router.push('/cut-list/layout');
+          window.dispatchEvent(new CustomEvent('kerf-local-storage', {
+            detail: { key: 'kerf-your-enthusiasm-cuts' },
+          }));
+          startTransition(() => router.push('/cut-list/layout'));
         } catch {
           state.setError(
             'Browser storage is unavailable. Log in to save this cut list.',
           );
         }
       } else {
+        if (state.dirty && state.storageError) {
+          state.setError('Download this draft before logging in. The browser could not keep a copy.');
+          return;
+        }
         const callback = id ? `/projects/${id}` : '/cut-list/new';
-        router.push(`/login?callbackUrl=${encodeURIComponent(callback)}`);
+        startTransition(() => router.push(`/login?callbackUrl=${encodeURIComponent(callback)}`));
       }
       return;
     }
     const savedId = await state.save();
     if (!savedId) return;
-    const query = source?.fileId
-      ? `?file=${encodeURIComponent(source.fileId)}&body=${source.bodyIndex ?? 0}`
-      : '';
-    router.push(
-      `/projects/${savedId}${destination === 'parts' ? '' : `/${destination}`}${query}`,
-    );
+    // Once saved, the server no longer has the deleted row's CAD references.
+    setRemoved(null);
+    if (id && destination === 'parts') return;
+    const path = `/projects/${savedId}${destination === 'parts' ? '' : `/${destination}`}${sourceQuery(source)}`;
+    startTransition(() => id ? router.push(path) : router.replace(path));
   }
 
   function remove(part: Part) {
@@ -107,7 +130,7 @@ export function PartsWorkspace({ id }: { id?: string }) {
     return (
       <div className="parts-page">
         <p role="alert">{state.error}</p>
-        <button className="parts-text-button" onClick={state.reloadSaved}>
+        <button className="parts-text-button" onClick={state.retry}>
           Try again
         </button>
         <Link className="parts-back" href="/cut-list">
@@ -127,24 +150,26 @@ export function PartsWorkspace({ id }: { id?: string }) {
             <input
               className="parts-title"
               aria-label="Cut list name"
+              placeholder="Cut list name"
               value={state.document.name}
               maxLength={200}
-              disabled={state.saving}
+              disabled={busy}
               onChange={(e) =>
                 state.change({ ...state.document, name: e.target.value })
               }
             />
           </h1>
           <span className="parts-save-status" role="status">
-            {state.saving ? 'Saving…' : state.dirty || !id ? 'Draft' : 'Saved'}
+            {state.saving ? 'Saving…' : tableBlocked || editing ? 'Editing' : state.dirty || !id ? 'Draft' : 'Saved'}
+            {' · '}{count} {count === 1 ? 'piece' : 'pieces'}
           </span>
         </div>
         <div className="parts-header-actions">
-          {(state.dirty || !id) && (
+          {(unsaved || !id) && (
             <button
               type="button"
               className="parts-text-button"
-              disabled={state.saving || isPending || tableBlocked}
+              disabled={blocked}
               onClick={() => void saveAndOpen('parts')}
             >
               {session ? 'Save' : 'Log in to save'}
@@ -152,26 +177,32 @@ export function PartsWorkspace({ id }: { id?: string }) {
           )}
           <button
             type="button"
-            className="app-button-secondary"
-            disabled={state.saving || isPending || tableBlocked || !state.document.parts.length}
+            className="app-button-primary"
+            disabled={blocked || !state.document.parts.length}
             onClick={() => void saveAndOpen('layout')}
           >
             Open layout →
           </button>
         </div>
       </header>
-      {state.error && (
+      {(state.error || state.storageError) && (
         <div className="parts-notice" role="alert">
-          <p>{state.error}</p>
-          {id && (
-            <div>
-              <button className="parts-text-button" onClick={downloadDraft}>
-                Download draft
-              </button>
-              <button className="parts-text-button" onClick={state.reloadSaved}>
-                Load saved version
-              </button>
-            </div>
+          {state.error && <p>{state.error}</p>}
+          {state.storageError && <p>{state.storageError}</p>}
+          <button className="parts-text-button" onClick={downloadDraft}>
+            Download draft
+          </button>
+          {id && !state.storageError && (
+            <button
+              className="parts-text-button"
+              disabled={busy || tableBlocked}
+              onClick={() => {
+                setRemoved(null);
+                state.reloadSaved();
+              }}
+            >
+              Load saved version
+            </button>
           )}
         </div>
       )}
@@ -189,7 +220,7 @@ export function PartsWorkspace({ id }: { id?: string }) {
                   type="button"
                   key={unit}
                   aria-pressed={units === unit}
-                  disabled={tableBlocked}
+                  disabled={busy || tableBlocked}
                   onClick={() => setUnits(unit)}
                 >
                   {unit}
@@ -200,8 +231,8 @@ export function PartsWorkspace({ id }: { id?: string }) {
           <div className="parts-toolbar-actions">
             <button
               type="button"
-              className="parts-text-button"
-              disabled={state.saving || isPending || tableBlocked}
+              className="app-button-secondary"
+              disabled={blocked}
               onClick={() => void saveAndOpen('step')}
             >
               Import 3D
@@ -212,15 +243,17 @@ export function PartsWorkspace({ id }: { id?: string }) {
           key={`${id ?? 'new'}:${state.updatedAt}`}
           parts={state.document.parts}
           units={units}
-          disabled={state.saving}
+          disabled={busy}
           onEdit={setEditor}
           onChange={state.updatePart}
           onRemove={remove}
           onBlockedChange={setTableBlocked}
+          onEditing={setEditing}
         />
         <div className="parts-table-footer">
-          <span>
-            {count} {count === 1 ? 'piece' : 'pieces'}
+          <span className="parts-keyboard-help">
+            {units === 'in' ? 'Use decimals or fractions, e.g. 1 1/2. ' : ''}
+            Tab moves between fields. Enter applies an edit. Esc cancels it.
           </span>
           {removed && (
             <span className="parts-undo" role="status">
@@ -228,7 +261,7 @@ export function PartsWorkspace({ id }: { id?: string }) {
               <button
                 type="button"
                 className="parts-text-button"
-                disabled={state.saving}
+                disabled={busy}
                 onClick={undoRemove}
               >
                 Undo

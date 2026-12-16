@@ -117,7 +117,8 @@ export function parseDimension(
     if (!/^(?:\d+(?:\.\d*)?|\.\d+)$/.test(value)) return null;
     parsed = Number(value);
   }
-  return Number.isFinite(parsed) ? convertDim(parsed, units, 'mm') : null;
+  const mm = convertDim(parsed, units, 'mm');
+  return Number.isFinite(mm) ? mm : null;
 }
 
 export function validateDocument(document: PartsDocument): string | null {
@@ -133,10 +134,22 @@ export function validateDocument(document: PartsDocument): string | null {
       return 'Give each part a name under 200 characters.';
     if (!Number.isSafeInteger(part.quantity) || part.quantity < 1)
       return `${part.name}: quantity must be a positive whole number.`;
+    if (part.quantity > 2_147_483_647)
+      return `${part.name}: quantity exceeds the database limit.`;
     if (![part.length, part.width].every((v) => Number.isFinite(v) && v > 0))
       return `${part.name}: length and width must be greater than zero.`;
     if (!Number.isFinite(part.thickness) || part.thickness < 0)
       return `${part.name}: thickness cannot be negative.`;
   }
   return null;
+}
+
+export function sourceQuery(source?: Part['source']) {
+  if (!source?.fileId) return '';
+  const params = new URLSearchParams({
+    file: source.fileId,
+    body: String(source.bodyIndex ?? 0),
+  });
+  if (source.faceIndex != null) params.set('face', String(source.faceIndex));
+  return `?${params}`;
 }

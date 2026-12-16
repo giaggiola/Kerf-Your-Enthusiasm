@@ -1,47 +1,31 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   createCutList,
   documentFromProject,
   fetchProject,
   saveParts,
 } from './repository';
-import {
-  validateDocument,
-  type Part,
-  type PartsDocument,
-} from '../domain/parts';
+import { openDraft, type Draft } from './drafts';
+import { validateDocument, type Part } from '../domain/parts';
 
-const emptyDocument: PartsDocument = { name: 'Untitled cut list', parts: [] };
-type Draft = { document: PartsDocument; updatedAt: string; dirty: boolean };
-const draftKey = (id?: string) => `kerf-parts-draft:${id ?? 'new'}`;
-
-function readDraft(id?: string): Draft | null {
-  try {
-    const value = JSON.parse(localStorage.getItem(draftKey(id)) ?? 'null');
-    return value &&
-      typeof value.document?.name === 'string' &&
-      Array.isArray(value.document.parts) &&
-      !validateDocument({ ...value.document, name: 'Draft' })
-      ? value
-      : null;
-  } catch {
-    return null;
-  }
-}
+const emptyDraft: Draft = {
+  document: { name: 'Untitled cut list', parts: [] },
+  updatedAt: '',
+  dirty: false,
+};
+const unavailable = 'Browser storage is unavailable. Save or download your changes before leaving.';
 
 export function usePartsDocument(id?: string) {
-  const [draft, setDraft] = useState<Draft>({
-    document: emptyDocument,
-    updatedAt: '',
-    dirty: false,
-  });
+  const [draft, setDraft] = useState(emptyDraft);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+  const [storageError, setStorageError] = useState('');
   const [loadFailed, setLoadFailed] = useState(false);
-  const [reload, setReload] = useState(0);
+  const [reload, setReload] = useState({ discard: false });
+  const browser = useRef<ReturnType<typeof openDraft> | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -50,32 +34,47 @@ export function usePartsDocument(id?: string) {
       setError('');
       setLoadFailed(false);
       try {
-        const local = readDraft(id);
-        if (id) {
-          const project = await fetchProject(id, controller.signal);
-          if (controller.signal.aborted) return;
-          if (local?.dirty) {
-            setDraft(local);
-            if (local.updatedAt !== project.updatedAt)
-              setError(
-                'The saved list changed while this browser had a draft. Reload the saved list to review the latest parts.',
-              );
-          } else
-            setDraft({
-              document: documentFromProject(project),
-              updatedAt: project.updatedAt,
-              dirty: false,
-            });
-        } else
-          setDraft(
-            local ?? { document: emptyDocument, updatedAt: '', dirty: false },
-          );
+        // A failed request must leave the browser draft intact. In particular,
+        // retrying a network failure is different from choosing the server copy.
+        const project = id ? await fetchProject(id, controller.signal) : null;
+        if (controller.signal.aborted) return;
+        const saved = project ? {
+          document: documentFromProject(project),
+          updatedAt: project.updatedAt,
+          dirty: false,
+        } : emptyDraft;
+        if (!reload.discard) {
+          try {
+            browser.current = openDraft(localStorage, id);
+            setStorageError('');
+          } catch {
+            browser.current = null;
+            setStorageError(unavailable);
+          }
+        }
+        const local = browser.current?.draft;
+        if (reload.discard) {
+          try {
+            browser.current?.clear(true);
+            setStorageError('');
+          } catch {
+            setStorageError('Could not back up this draft. Download it before leaving.');
+            return;
+          }
+        } else if (local) {
+          setDraft(local);
+          if (project && local.updatedAt !== project.updatedAt)
+            setError(
+              'The saved list changed while this browser had a draft. Download the draft before loading the saved version.',
+            );
+          return;
+        }
+        setDraft(saved);
       } catch (e) {
         if (!controller.signal.aborted) {
-          setError(
-            e instanceof Error ? e.message : 'Could not load this cut list.',
-          );
-          setLoadFailed(true);
+          setError(e instanceof Error ? e.message : 'Could not load this cut list.');
+          // A refresh failure should not hide the open draft or its download.
+          setLoadFailed(!reload.discard);
         }
       } finally {
         if (!controller.signal.aborted) setLoading(false);
@@ -86,28 +85,14 @@ export function usePartsDocument(id?: string) {
   }, [id, reload]);
 
   useEffect(() => {
-    if (loading || loadFailed) return;
+    if (loading || loadFailed || !draft.dirty || !browser.current) return;
     try {
-      localStorage.setItem(draftKey(id), JSON.stringify(draft));
-    } catch {
-      setError(
-        'Browser draft storage is unavailable. Save your changes before leaving.',
-      );
+      browser.current.write(draft);
+      setStorageError('');
+    } catch (e) {
+      setStorageError(e instanceof Error && !(e instanceof DOMException) ? e.message : unavailable);
     }
-  }, [draft, id, loading, loadFailed]);
-
-  useEffect(() => {
-    function beforeUnload(event: BeforeUnloadEvent) {
-      if (!draft.dirty) return;
-      event.preventDefault();
-    }
-    window.addEventListener('beforeunload', beforeUnload);
-    return () => window.removeEventListener('beforeunload', beforeUnload);
-  }, [draft.dirty]);
-
-  function change(document: PartsDocument) {
-    setDraft((previous) => ({ ...previous, document, dirty: true }));
-  }
+  }, [draft, loading, loadFailed]);
 
   async function save(): Promise<string | null> {
     const error = validateDocument(draft.document);
@@ -115,44 +100,30 @@ export function usePartsDocument(id?: string) {
       setError(error);
       return null;
     }
+    if (id && !draft.dirty) return id;
     setSaving(true);
     setError('');
     try {
-      if (id) {
-        if (!draft.dirty) return id;
-        const saved = await saveParts(id, draft.document, draft.updatedAt);
-        const next = { ...draft, dirty: false, updatedAt: saved.updatedAt };
-        try {
-          localStorage.setItem(draftKey(id), JSON.stringify(next));
-        } catch {
-          /* Server save succeeded. */
-        }
-        setDraft(next);
-        return id;
+      const saved = id
+        ? { id, ...await saveParts(id, draft.document, draft.updatedAt) }
+        : await createCutList(draft.document);
+      if (!saved.id || !Number.isFinite(Date.parse(saved.updatedAt))) {
+        throw new Error('Could not confirm the save. Your draft is still open.');
       }
-      const created = await createCutList(draft.document);
       try {
-        localStorage.removeItem(draftKey());
+        browser.current?.clear();
+        setStorageError('');
       } catch {
-        /* Server save succeeded. */
+        setStorageError('Saved online. A separate draft remains in this browser.');
       }
-      return created.id;
+      setDraft({ ...draft, dirty: false, updatedAt: saved.updatedAt });
+      return saved.id;
     } catch (e) {
-      setError(
-        e instanceof Error ? e.message : 'Could not save this cut list.',
-      );
+      setError(e instanceof Error ? e.message : 'Could not save this cut list.');
       return null;
     } finally {
       setSaving(false);
     }
-  }
-
-  function reloadSaved() {
-    // Keep a recoverable copy when the user chooses the newer server version.
-    const existing = localStorage.getItem(draftKey(id));
-    if (existing) localStorage.setItem(`${draftKey(id)}:previous`, existing);
-    localStorage.removeItem(draftKey(id));
-    setReload((value) => value + 1);
   }
 
   function updatePart(part: Part) {
@@ -176,10 +147,13 @@ export function usePartsDocument(id?: string) {
     loading,
     saving,
     error,
+    storageError,
     loadFailed,
-    change,
+    change: (document: Draft['document']) =>
+      setDraft((previous) => ({ ...previous, document, dirty: true })),
     save,
-    reloadSaved,
+    retry: () => setReload({ discard: false }),
+    reloadSaved: () => setReload({ discard: true }),
     updatePart,
     setError,
   };

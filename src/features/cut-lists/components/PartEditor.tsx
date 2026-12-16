@@ -23,6 +23,7 @@ export function PartEditor({
   const dialog = useRef<HTMLDialogElement>(null);
   const [error, setError] = useState('');
   const imported = !!part?.source;
+  const [modified, setModified] = useState(false);
   useEffect(() => {
     dialog.current?.showModal();
   }, []);
@@ -71,7 +72,7 @@ export function PartEditor({
         if (event.target === event.currentTarget) onClose();
       }}
     >
-      <form onSubmit={submit} className="part-editor">
+      <form onSubmit={submit} className="part-editor" onChange={() => setModified(true)}>
         <div className="parts-dialog-heading">
           <h2 id="part-editor-title">{part ? 'Edit part' : 'Add part'}</h2>
           <button
@@ -171,13 +172,21 @@ export function PartEditor({
             <div className="parts-source">
               <p>{part.source?.filename || 'Imported 3D model'}</p>
               <p>Dimensions follow the selected CAD face.</p>
-              <button
-                type="button"
-                className="parts-text-button"
-                onClick={onSource}
-              >
-                Review source →
-              </button>
+              {part.source?.fileId ? (
+                <>
+                  <button
+                    type="button"
+                    className="parts-text-button"
+                    disabled={modified}
+                    onClick={onSource}
+                  >
+                    Review source →
+                  </button>
+                  {modified && <p>Apply or cancel your edits before reviewing the source.</p>}
+                </>
+              ) : (
+                <p>The original STEP file is unavailable.</p>
+              )}
             </div>
           )}
         </details>

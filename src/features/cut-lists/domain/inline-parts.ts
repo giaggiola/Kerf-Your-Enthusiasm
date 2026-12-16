@@ -9,6 +9,7 @@ export const fieldLabels: Record<PartField, string> = {
 export const isDimension = (field: PartField) => field === 'length' || field === 'width' || field === 'thickness';
 
 export function partFieldText(part: Part, field: PartField, units: UnitSystem) {
+  if (field === 'thickness' && !part.thickness) return '';
   return isDimension(field) ? formatDimension(part[field] as number, units) : String(part[field]);
 }
 

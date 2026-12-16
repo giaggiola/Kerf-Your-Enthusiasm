@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { decodeDraft, draftKey, openDraft } from '../persistence/drafts';
+import { readResponse } from '../persistence/repository';
 import { editPartField, partFieldText } from './inline-parts';
 import {
   parseDimension,
   partFromStorage,
   partToStorage,
+  sourceQuery,
   validateDocument,
 } from './parts';
 
@@ -88,4 +91,81 @@ test('equal names and sizes stay separate parts; duplicate identities and invali
     validateDocument({ name: 'Cabinet', parts: [{ ...part, length: 0 }] })!,
     /length and width/,
   );
+});
+
+test('reviewing a source restores the exact STEP face, including index zero', () => {
+  assert.equal(sourceQuery(partFromStorage(stored, 'in').source), '?file=file-1&body=0&face=0');
+  assert.equal(sourceQuery({ fileId: 'a&b', bodyIndex: 1 }), '?file=a%26b&body=1');
+  assert.equal(sourceQuery({ sessionId: 'old' }), '');
+  assert.equal(sourceQuery(), '');
+});
+
+test('unspecified thickness displays as an empty input and remains a wildcard', () => {
+  const part = { ...partFromStorage(stored, 'in'), thickness: 0, source: undefined };
+  assert.equal(partFieldText(part, 'thickness', 'mm'), '');
+  assert.equal(editPartField(part, 'thickness', '', 'mm').part, part);
+  assert.equal(editPartField(part, 'thickness', '3/4', 'in').part?.thickness.toFixed(2), '19.05');
+});
+
+test('reject impossible dimension conversions and quantities outside PostgreSQL integer range', () => {
+  const part = partFromStorage(stored, 'in');
+  assert.equal(parseDimension('9'.repeat(307), 'in'), null);
+  assert.match(editPartField(part, 'quantity', '2147483648', 'in').error!, /quantity/);
+});
+
+const localDraft = {
+  dirty: true,
+  updatedAt: '2026-09-01T12:00:00.000Z',
+  document: { name: '', parts: [partFromStorage(stored, 'in')] },
+};
+
+function browserStorage() {
+  const items = new Map<string, string>();
+  return {
+    getItem: (key: string) => items.get(key) ?? null,
+    setItem: (key: string, value: string) => { items.set(key, value); },
+    removeItem: (key: string) => { items.delete(key); },
+  };
+}
+
+test('restore unfinished titles and reject stale or malformed browser records', () => {
+  const raw = JSON.stringify(localDraft);
+  assert.equal(decodeDraft(raw)?.document.name, '');
+  assert.equal(decodeDraft(raw)?.document.parts[0].source?.faceIndex, 0);
+  assert.equal(decodeDraft(JSON.stringify({ ...localDraft, dirty: false })), null);
+  assert.equal(decodeDraft(raw.replace('"material"', '"other"')), null);
+  assert.equal(decodeDraft('{'), null);
+  assert.equal(decodeDraft(null), null);
+});
+
+test('retry reads are non-destructive and stale tabs cannot overwrite or clear a newer draft', () => {
+  const storage = browserStorage();
+  const key = draftKey('project');
+  const first = openDraft(storage, 'project');
+  first.write(localDraft);
+  const retry = openDraft(storage, 'project');
+  assert.equal(retry.draft?.document.parts[0].name, 'Shelf');
+  const next = { ...localDraft, document: { ...localDraft.document, name: 'Cupboard' } };
+  retry.write(next);
+  assert.throws(() => first.write(localDraft), /another tab/);
+  assert.throws(() => first.clear(), /another tab/);
+  assert.equal(storage.getItem(key), JSON.stringify(next));
+  retry.clear(true);
+  assert.equal(storage.getItem(key), null);
+  assert.equal(storage.getItem(`${key}:previous`), JSON.stringify(next));
+});
+
+test('storage quota errors leave the active draft intact', () => {
+  const storage = browserStorage();
+  const local = openDraft(storage);
+  local.write(localDraft);
+  storage.setItem = () => { throw new Error('quota'); };
+  assert.throws(() => local.clear(true), /quota/);
+  assert.equal(storage.getItem(draftKey()), JSON.stringify(localDraft));
+});
+
+test('invalid responses never count as successful project saves', async () => {
+  await assert.rejects(readResponse(new Response('<html>')), /Unexpected response/);
+  await assert.rejects(readResponse(new Response(null, { status: 401 })), /session/);
+  await assert.rejects(readResponse(Response.json({ error: 'Newer revision' }, { status: 409 })), /Newer revision/);
 });

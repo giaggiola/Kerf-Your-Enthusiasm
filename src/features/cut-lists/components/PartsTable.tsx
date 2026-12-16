@@ -7,10 +7,11 @@ import { fieldLabels, partFields, type PartField } from '../domain/inline-parts'
 import { PartCell } from './PartCell';
 import { NewPartRow, fieldClass } from './NewPartRow';
 
-export function PartsTable({ parts, units, disabled, onEdit, onChange, onRemove, onBlockedChange }: {
+export function PartsTable({ parts, units, disabled, onEdit, onChange, onRemove, onBlockedChange, onEditing }: {
   parts: Part[]; units: UnitSystem; disabled: boolean;
   onEdit: (part: Part) => void; onChange: (part: Part) => void; onRemove: (part: Part) => void;
   onBlockedChange: (blocked: boolean) => void;
+  onEditing: (editing: boolean) => void;
 }) {
   const [adding, setAdding] = useState(false);
   const [invalid, setInvalid] = useState<Set<string>>(new Set());
@@ -46,16 +47,20 @@ export function PartsTable({ parts, units, disabled, onEdit, onChange, onRemove,
               {partFields.map((field) => (
                 <td key={field} className={fieldClass[field]}>
                   <PartCell key={`${field}:${units}`} part={part} field={field} units={units} disabled={disabled}
-                    onChange={onChange} onValidity={(field, error) => validity(part, field, error)} />
-                  {field === 'name' && part.source && <span className="part-source-label" title={part.source.filename}>3D</span>}
+                    onChange={onChange} onEditing={onEditing} onValidity={(field, error) => validity(part, field, error)} />
+                  {field === 'name' && (part.source || part.group) && (
+                    <span className="part-source-label" title={part.source?.filename}>
+                      {[part.group, part.source && `3D · ${part.source.filename || 'Imported model'}`].filter(Boolean).join(' · ')}
+                    </span>
+                  )}
                 </td>
               ))}
               <td className="parts-row-actions">
-                <button type="button" className="parts-text-button" disabled={disabled || invalid.size > 0}
+                <button type="button" className="parts-text-button" disabled={disabled || blocked}
                   onClick={() => onEdit(part)} aria-label={`Details for ${part.name}`} title="Group and source details">···</button>
                 <button type="button" className="parts-remove-button" disabled={disabled}
                   onClick={() => {
-                    setInvalid((current) => new Set([...current].filter((key) => !key.startsWith(`${part.id}:`))));
+                    setInvalid((current) => new Set([...current].filter((key) => !partFields.some((field) => key === `${part.id}:${field}`))));
                     onRemove(part);
                   }} aria-label={`Remove ${part.name}`} title="Remove part">×</button>
               </td>

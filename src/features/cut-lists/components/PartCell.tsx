@@ -5,18 +5,37 @@ import type { UnitSystem } from '@/types';
 import type { Part } from '../domain/parts';
 import { editPartField, fieldLabels, isDimension, partFieldText, type PartField } from '../domain/inline-parts';
 
-export function PartCell({ part, field, units, disabled, onChange, onValidity }: {
+export function PartCell({ part, field, units, disabled, onChange, onValidity, onEditing }: {
   part: Part; field: PartField; units: UnitSystem; disabled: boolean;
   onChange: (part: Part) => void;
   onValidity: (field: PartField, invalid: boolean) => void;
+  onEditing: (editing: boolean) => void;
 }) {
-  const [editing, setEditing] = useState(false);
-  const [text, setText] = useState('');
+  const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState('');
-  const original = useRef(part[field]);
+  const cancel = useRef(false);
   const readOnly = !!part.source && isDimension(field);
   const label = `${fieldLabels[field]} for ${part.name}`;
   const errorId = `${part.id}-${field}-error`;
+  const display = partFieldText(part, field, units);
+  const optional = field === 'thickness' || field === 'material';
+
+  // Keep partial input (especially fractions like "1 1/") out of the
+  // document. Blur or Enter commits once, and Escape needs no undo write.
+  function finish() {
+    onEditing(false);
+    if (cancel.current) {
+      cancel.current = false;
+      setText(null);
+      setError('');
+      if (error) onValidity(field, false);
+      return;
+    }
+    if (text === null || error) return;
+    const { part: next } = editPartField(part, field, text, units);
+    if (next && next[field] !== part[field]) onChange(next);
+    setText(null);
+  }
 
   return (
     <div className="part-cell">
@@ -24,8 +43,9 @@ export function PartCell({ part, field, units, disabled, onChange, onValidity }:
       <input
         className="part-cell-input"
         aria-label={label}
-        title={readOnly ? 'Dimensions follow the CAD source.' : `${partFieldText(part, field, units)}${isDimension(field) ? ` ${units}` : ''}`}
-        value={editing || error ? text : partFieldText(part, field, units)}
+        title={readOnly ? 'Dimensions follow the CAD source.' : display ? `${display}${isDimension(field) ? ` ${units}` : ''}` : 'Matches any stock'}
+        value={text ?? display}
+        placeholder={optional ? 'Any' : undefined}
         readOnly={readOnly}
         disabled={disabled}
         aria-invalid={!!error}
@@ -33,33 +53,21 @@ export function PartCell({ part, field, units, disabled, onChange, onValidity }:
         inputMode={field === 'quantity' ? 'numeric' : isDimension(field) && units === 'mm' ? 'decimal' : 'text'}
         maxLength={200}
         list={field === 'material' ? 'inline-part-materials' : undefined}
-        onFocus={() => {
-          original.current = part[field];
-          if (!error) setText(partFieldText(part, field, units));
-          setEditing(true);
-        }}
         onChange={(event) => {
           const value = event.target.value;
           setText(value);
+          onEditing(value !== display);
           const result = editPartField(part, field, value, units);
+          if (!!result.error !== !!error) onValidity(field, !!result.error);
           setError(result.error ?? '');
-          onValidity(field, !!result.error);
-          if (result.part) onChange(result.part);
         }}
-        onBlur={() => setEditing(false)}
+        onBlur={finish}
         onKeyDown={(event) => {
-          if (event.key === 'Enter') {
+          if (event.nativeEvent.isComposing) return;
+          if (event.key === 'Enter' || event.key === 'Escape') {
             event.preventDefault();
-            event.currentTarget.blur();
-          }
-          if (event.key === 'Escape') {
-            event.preventDefault();
-            const restored = { ...part, [field]: original.current };
-            if (restored[field] !== part[field]) onChange(restored);
-            setText(partFieldText(restored, field, units));
-            setError('');
-            onValidity(field, false);
-            event.currentTarget.blur();
+            cancel.current = event.key === 'Escape';
+            if (cancel.current || !error) event.currentTarget.blur();
           }
         }}
       />

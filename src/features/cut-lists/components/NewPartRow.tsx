@@ -38,7 +38,7 @@ export function NewPartRow({ units, onAdd, onCancel }: {
   return (
     <>
       <tr className="parts-new-row" onKeyDown={(event) => {
-        if (event.key === 'Escape') { event.preventDefault(); onCancel(); }
+        if (!event.nativeEvent.isComposing && event.key === 'Escape') { event.preventDefault(); onCancel(); }
       }}>
         {partFields.map((field) => (
           <td key={field} className={fieldClass[field]}>
@@ -48,12 +48,12 @@ export function NewPartRow({ units, onAdd, onCancel }: {
               className="part-cell-input" form="new-inline-part" name={field}
               aria-label={`New part ${fieldLabels[field].toLowerCase()}`}
               defaultValue={field === 'quantity' ? '1' : ''}
-              placeholder={field === 'name' ? 'Part name' : field === 'material' || field === 'thickness' ? 'Optional' : ''}
+              placeholder={field === 'name' ? 'Part name' : field === 'material' || field === 'thickness' ? 'Any' : ''}
               inputMode={field === 'quantity' ? 'numeric' : isDimension(field) && units === 'mm' ? 'decimal' : 'text'}
               maxLength={200} required={!['thickness', 'material'].includes(field)}
               list={field === 'material' ? 'inline-part-materials' : undefined}
               onKeyDown={(event) => {
-                if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.form?.requestSubmit(); }
+                if (!event.nativeEvent.isComposing && event.key === 'Enter') { event.preventDefault(); event.currentTarget.form?.requestSubmit(); }
               }}
             />
           </td>
