@@ -1,0 +1,127 @@
+.layout-editor {
+  display: flex;
+  flex-direction: column;
+  min-height: 100%;
+  min-width: 0;
+  border: 1px solid var(--line);
+  background: white;
+  color: var(--ink);
+  font: 12px/1.4 Arial, sans-serif;
+  font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+}
+.layout-toolbar, .layout-selection, .layout-warning, .sheet-footer, .layout-tray > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+}
+.layout-toolbar, .layout-selection, .layout-warning {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.layout-tools, .layout-zoom, .layout-details {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.layout-tools:last-child { margin-left: auto; }
+.layout-editor button, .sheet-menu button {
+  font: inherit;
+  color: var(--ink);
+  border: 0;
+  background: transparent;
+  min-height: 32px;
+  padding: 5px 8px;
+}
+.layout-editor button:disabled { opacity: 0.42; }
+.layout-editor button:hover:not(:disabled), .sheet-menu button:hover { background: var(--soft); }
+.layout-editor button:is(.layout-primary, [aria-pressed='true']) {
+  color: white;
+  background: var(--ink);
+  padding-inline: 12px;
+}
+.layout-editor button:is(.layout-primary, [aria-pressed='true']):hover:not(:disabled) { background: #333; }
+.layout-zoom {
+  flex-wrap: nowrap;
+  gap: 0;
+  border: 1px solid var(--line);
+}
+.layout-zoom button { min-width: 30px; min-height: 30px; }
+.layout-zoom button:not(:nth-child(2)) { font-size: 16px; line-height: 1; }
+.layout-zoom button:nth-child(2) { min-width: 52px; border-inline: 1px solid var(--line); }
+.layout-selection { min-height: 44px; padding-block: 5px; }
+.layout-details, .layout-help, .sheet-size, .sheet-heading span, .sheet-footer { color: #51575d; }
+.layout-details { gap: 4px 12px; overflow-wrap: anywhere; }
+.layout-details strong { color: var(--ink); }
+.layout-editor .layout-warning { background: #fff0ec; color: #94291e; justify-content: flex-start; }
+.layout-warning button, .layout-tray button, .sheet-footer button { text-decoration: underline; text-underline-offset: 3px; }
+.layout-port {
+  display: flex;
+  flex: 1 0 auto;
+  align-content: flex-start;
+  align-items: flex-start;
+  justify-content: safe center;
+  flex-wrap: wrap;
+  gap: 16px;
+  padding: 12px;
+  max-height: max(440px, calc(100dvh - 215px));
+  overflow: auto;
+  background: #f4f5f3;
+}
+.layout-sheet { flex: none; user-select: none; }
+.sheet-heading { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+.sheet-heading strong { flex: none; }
+.sheet-heading span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.sheet-canvas {
+  display: block;
+  margin-inline: auto;
+  background: white;
+  outline: 1px solid #73828a;
+  cursor: crosshair;
+}
+.sheet-canvas [data-key] { cursor: grab; }
+.sheet-canvas [data-key]:focus-visible { outline: 2px solid #084d75; outline-offset: 2px; }
+.sheet-canvas:has([aria-pressed="true"]) { touch-action: none; }
+.layout-port[data-pan='true'] { touch-action: none; cursor: grab; }
+.layout-port[data-pan='true'] .sheet-canvas { pointer-events: none; }
+.sheet-ghost {
+  position: fixed;
+  z-index: 500;
+  background: #174b72b5;
+  color: white;
+  border: 1px solid #174b72;
+  font-size: 12px;
+  padding: 4px;
+  pointer-events: none;
+  overflow: hidden;
+}
+.sheet-size { margin-top: 8px; }
+.sheet-footer button { padding-inline: 0; }
+.sheet-footer .sheet-conflict { color: #94291e; }
+.layout-tray { padding: 12px; border-top: 1px solid var(--line); overflow-wrap: anywhere; }
+.layout-tray > div { margin-top: 6px; }
+.layout-tray > div span:first-child { margin-right: auto; }
+.layout-tray summary { cursor: pointer; font-weight: bold; }
+.layout-unplaced { background: #fff6e8; color: #75430c; }
+.sheet-menu {
+  position: fixed;
+  z-index: 500;
+  width: min(212px, calc(100vw - 16px));
+  max-height: calc(100dvh - 16px);
+  overflow: auto;
+  background: white;
+  border: 1px solid var(--line);
+  padding: 4px;
+  font-size: 13px;
+}
+.sheet-menu button { display: block; width: 100%; text-align: left; }
+.sheet-menu span { display: block; border-top: 1px solid var(--line); padding: 8px; color: var(--muted); font-size: 11px; }
+@container (max-width: 420px) {
+  .layout-toolbar, .layout-selection { padding-inline: 8px; }
+  .layout-tools { gap: 1px; }
+  .layout-tools button { padding-inline: 6px; }
+  .layout-selection { font-size: 12px; }
+}

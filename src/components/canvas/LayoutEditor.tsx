@@ -1,11 +1,13 @@
 'use client';
 
 import { useState, useMemo, useCallback, useRef, useEffect } from 'react';
-import type { OptimizationResult, ManualOverrides, PartInstanceKey } from '@/types';
-import type { LayoutAction } from '@/hooks/useLayoutEditor';
-import { buildMergedSheet, findConflicts, computeUsedArea, snapToGrid } from '@/lib/layout-utils';
+import type { OptimizationResult, ManualOverrides, PartInstanceKey, PlacedCut, UnitSystem } from '@/types';
+import { placementChanges, type LayoutAction } from '@/hooks/useLayoutEditor';
+import { buildMergedSheet, findConflicts, computeUsedArea } from '@/lib/layout-utils';
+import { dim, size, dropPosition, fitScale } from './geometry';
 import SheetCanvas from './SheetCanvas';
 import ContextMenu from './ContextMenu';
+import './layout-editor.css';
 
 interface LayoutEditorProps {
   result: OptimizationResult;
@@ -16,6 +18,9 @@ interface LayoutEditorProps {
   canRedo: boolean;
   showLabels: boolean;
   gridSize: number;
+  units: UnitSystem;
+  margin: number;
+  kerf: number;
   dispatch: (action: LayoutAction) => void;
   onExcludeKeys: (keys: PartInstanceKey[]) => void;
   onRestoreExcludedKey: (key: PartInstanceKey) => void;
@@ -24,581 +29,237 @@ interface LayoutEditorProps {
   onReoptimizeAll: () => void;
 }
 
-interface ContextMenuState {
-  key: PartInstanceKey;
-  clientX: number;
-  clientY: number;
-  sheetIndex: number;
-}
-
-interface PartOverlayState {
-  key: PartInstanceKey;
-  clientX: number;
-  clientY: number;
-}
-
-const MAX_DISPLAY_WIDTH = 500;
+type Point = { x: number; y: number };
 
 export default function LayoutEditor({
-  result,
-  overrides,
-  selectedKeys,
-  excludedCuts,
-  canUndo,
-  canRedo,
-  showLabels,
-  gridSize,
-  dispatch,
-  onExcludeKeys,
-  onRestoreExcludedKey,
-  onRestoreAllExcluded,
-  onReoptimize,
-  onReoptimizeAll,
+  result, overrides, selectedKeys, excludedCuts, canUndo, canRedo, showLabels, gridSize,
+  units, margin, kerf, dispatch, onExcludeKeys, onRestoreExcludedKey,
+  onRestoreAllExcluded, onReoptimize, onReoptimizeAll,
 }: LayoutEditorProps) {
   const [zoom, setZoom] = useState(1);
-  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [partOverlay, setPartOverlay] = useState<PartOverlayState | null>(null);
-  const [unplacedOpen, setUnplacedOpen] = useState(true);
-  const [excludedOpen, setExcludedOpen] = useState(true);
-
-  const sheetRefs = useRef<(HTMLDivElement | null)[]>([]);
-  const [draggingKey, setDraggingKey] = useState<PartInstanceKey | null>(null);
-  const [dropTargetSheet, setDropTargetSheet] = useState<number | null>(null);
-
+  const [panMode, setPanMode] = useState(false);
+  const [menu, setMenu] = useState<{ key: string; x: number; y: number } | null>(null);
+  const [notice, setNotice] = useState('');
+  const [viewport, setViewport] = useState({ width: 640, height: 520 });
+  const port = useRef<HTMLDivElement>(null);
+  const pan = useRef<Point | null>(null);
+  const { sheets, unplaced } = result;
   useEffect(() => {
-    if (!draggingKey) return;
-    const onMove = (e: PointerEvent) => {
-      for (let i = 0; i < sheetRefs.current.length; i++) {
-        const el = sheetRefs.current[i];
-        if (!el) continue;
-        const r = el.getBoundingClientRect();
-        if (e.clientX >= r.left && e.clientX <= r.right &&
-            e.clientY >= r.top  && e.clientY <= r.bottom) {
-          setDropTargetSheet(i);
-          return;
-        }
-      }
-      setDropTargetSheet(null);
-    };
-    window.addEventListener('pointermove', onMove);
-    return () => window.removeEventListener('pointermove', onMove);
-  }, [draggingKey]);
+    const el = port.current;
+    if (!el) return;
+    const resize = () => setViewport({
+      width: Math.max(120, el.clientWidth - 26),
+      height: Math.max(320, Math.min(780, window.innerHeight - 310)),
+    });
+    const observer = new ResizeObserver(resize);
+    observer.observe(el);
+    window.addEventListener('resize', resize);
+    return () => { observer.disconnect(); window.removeEventListener('resize', resize); };
+  }, []);
+  const scale = fitScale(sheets, viewport.width, viewport.height) * zoom;
 
-  const baseScale = useMemo(() => {
-    if (result.sheets.length === 0) return 4;
-    const largest = Math.max(...result.sheets.map(s => Math.max(s.w, s.l)));
-    return MAX_DISPLAY_WIDTH / largest;
-  }, [result.sheets]);
+  const { layouts, placed, conflicts, stock } = useMemo(() => {
+    const placed = new Map<string, { cut: PlacedCut; index: number }>();
+    const conflicts = new Set<string>();
+    const stock = new Map<string, { sheet: typeof sheets[number]; count: number }>();
+    const layouts = sheets.map((sheet, index) => {
+      const cuts = buildMergedSheet(sheet, index, overrides, sheets);
+      const issues = findConflicts(cuts, sheet, kerf, margin);
+      issues.forEach(key => conflicts.add(key));
+      cuts.forEach(cut => placed.set(cut.instanceKey, { cut, index }));
+      const key = JSON.stringify([sheet.name, sheet.mat, sheet.w, sheet.l, sheet.t]);
+      stock.set(key, { sheet, count: (stock.get(key)?.count ?? 0) + 1 });
+      return { sheet, cuts, issues, used: Math.round(computeUsedArea(cuts) / (sheet.w * sheet.l) * 100) };
+    });
+    return { layouts, placed, conflicts, stock };
+  }, [sheets, overrides, kerf, margin]);
 
-  const scale = baseScale * zoom;
-
-  const mergedSheets = useMemo(
-    () => result.sheets.map((sheet, i) => buildMergedSheet(sheet, i, overrides, result.sheets)),
-    [result.sheets, overrides]
-  );
-
-  const conflictSets = useMemo(
-    () => mergedSheets.map((cuts, i) => findConflicts(cuts, result.sheets[i])),
-    [mergedSheets, result.sheets]
-  );
-
-  const allConflictCount = useMemo(
-    () => new Set(conflictSets.flatMap(s => [...s])).size,
-    [conflictSets]
-  );
-
-  const sheetMetrics = useMemo(
-    () => result.sheets.map((sheet, i) => {
-      const merged = mergedSheets[i];
-      const usedArea = computeUsedArea(merged);
-      const totalArea = sheet.w * sheet.l;
-      const utilPct = totalArea > 0 ? Math.round((usedArea / totalArea) * 100) : 0;
-      const pinnedCount = merged.filter(c => overrides[c.instanceKey]?.pinned).length;
-      const conflictCount = conflictSets[i].size;
-      return { utilPct, pinnedCount, conflictCount };
-    }),
-    [result.sheets, mergedSheets, overrides, conflictSets]
-  );
-
-  const findSheetIndex = useCallback(
-    (key: PartInstanceKey): number => {
-      const ov = overrides[key];
-      if (ov?.sheetIndex !== undefined) return ov.sheetIndex;
-      for (let i = 0; i < result.sheets.length; i++) {
-        if (result.sheets[i].cuts.some(c => c.instanceKey === key)) return i;
-      }
-      return 0;
-    },
-    [overrides, result.sheets]
-  );
-
-  // Look up a PlacedCut by key across all merged sheets
-  const findPlacedCut = useCallback(
-    (key: PartInstanceKey) => {
-      for (const merged of mergedSheets) {
-        const c = merged.find(c => c.instanceKey === key);
-        if (c) return c;
-      }
-      return null;
-    },
-    [mergedSheets]
-  );
-
-  const handlePartDrop = useCallback(
-    (key: PartInstanceKey, x: number, y: number, sheetIndex: number, clientX: number, clientY: number) => {
-      // Check if the pointer landed over a different sheet
-      for (let i = 0; i < result.sheets.length; i++) {
-        if (i === sheetIndex) continue;
-        const el = sheetRefs.current[i];
-        if (!el) continue;
-        const r = el.getBoundingClientRect();
-        if (clientX >= r.left && clientX <= r.right &&
-            clientY >= r.top  && clientY <= r.bottom) {
-          const cut = findPlacedCut(key);
-          const unitX = snapToGrid(Math.max(0, (clientX - r.left) / scale - (cut?.pw ?? 0) / 2), gridSize);
-          const unitY = snapToGrid(Math.max(0, (clientY - r.top)  / scale - (cut?.ph ?? 0) / 2), gridSize);
-          dispatch({ type: 'MOVE', key, x: unitX, y: unitY, sheetIndex: i });
-          if (!selectedKeys.has(key)) dispatch({ type: 'SELECT', keys: [key], additive: false });
-          return;
-        }
-      }
-      // Same-sheet drop
-      dispatch({ type: 'MOVE', key, x, y, sheetIndex });
-      if (!selectedKeys.has(key)) dispatch({ type: 'SELECT', keys: [key], additive: false });
-    },
-    [dispatch, selectedKeys, result.sheets, findPlacedCut, scale, gridSize]
-  );
-
-  const handlePartSelect = useCallback(
-    (key: PartInstanceKey, additive: boolean) => dispatch({ type: 'SELECT', keys: [key], additive }),
-    [dispatch]
-  );
-
-  const handleRubberBandSelect = useCallback(
-    (keys: PartInstanceKey[]) => dispatch({ type: 'SELECT', keys, additive: false }),
-    [dispatch]
-  );
-
-  const handleContextMenu = useCallback(
-    (key: PartInstanceKey | null, clientX: number, clientY: number) => {
-      if (!key) return;
-      setContextMenu({ key, clientX, clientY, sheetIndex: findSheetIndex(key) });
-    },
-    [findSheetIndex]
-  );
-
-  const handleStageClick = useCallback(() => {
-    dispatch({ type: 'DESELECT_ALL' });
-    setPartOverlay(null);
+  const select = useCallback((keys: string[], additive = false) => {
+    setNotice('');
+    setMenu(null);
+    dispatch({ type: 'SELECT', keys, additive });
   }, [dispatch]);
 
-  const handlePartInfo = useCallback(
-    (key: PartInstanceKey, clientX: number, clientY: number) => {
-      setPartOverlay({ key, clientX, clientY });
-    },
-    []
-  );
+  const openMenu = useCallback((key: string, x: number, y: number) => {
+    select([key]);
+    setMenu({ key, x, y });
+  }, [select]);
 
-  const handleRotate = useCallback(() => {
-    if (!contextMenu) return;
-    for (const sheet of result.sheets) {
-      const cut = sheet.cuts.find(c => c.instanceKey === contextMenu.key);
-      if (cut) { dispatch({ type: 'ROTATE', key: contextMenu.key, cut, currentOverride: overrides[contextMenu.key] }); return; }
+  function move(part: PlacedCut, index: number, x: number, y: number, pin = true) {
+    const at = dropPosition(sheets[index], part, x, y, margin, gridSize);
+    if (!at) {
+      setNotice('This part needs a sheet with matching material, thickness and usable space.');
+      return;
     }
-  }, [contextMenu, result.sheets, overrides, dispatch]);
+    select([part.instanceKey]);
+    dispatch({ type: 'EDIT', patches: {
+      [part.instanceKey]: pin
+        ? { ...at, pinned: true, sheetIndex: index, rot: part.rot }
+        : { pinned: false, sheetIndex: index },
+    } });
+  }
 
-  const handlePin = useCallback(() => {
-    if (!contextMenu) return;
-    const key = contextMenu.key;
-    for (let i = 0; i < result.sheets.length; i++) {
-      const cut = result.sheets[i].cuts.find(c => c.instanceKey === key);
-      if (cut) {
-        const ov = overrides[key];
-        dispatch({ type: 'PIN', key, x: ov?.x ?? cut.x, y: ov?.y ?? cut.y, rot: ov?.rot ?? cut.rot, sheetIndex: ov?.sheetIndex ?? i });
-        return;
-      }
-    }
-  }, [contextMenu, result.sheets, overrides, dispatch]);
+  function drop(part: PlacedCut, pointer: Point, grab: Point) {
+    const under = document.elementFromPoint(pointer.x, pointer.y)?.closest<SVGSVGElement>('svg.sheet-canvas');
+    if (!under || !port.current?.contains(under)) return;
+    const bounds = under.getBoundingClientRect();
+    move(part, Number(under.dataset.sheet),
+      (pointer.x - bounds.left - grab.x) / scale, (pointer.y - bounds.top - grab.y) / scale);
+  }
 
-  const handleUnpin = useCallback(() => {
-    if (!contextMenu) return;
-    dispatch({ type: 'UNPIN', key: contextMenu.key });
-  }, [contextMenu, dispatch]);
-
-  const handleMoveToSheet = useCallback(
-    (targetSheet: number) => {
-      if (!contextMenu) return;
-      const ov = overrides[contextMenu.key];
-      dispatch({ type: 'MOVE', key: contextMenu.key, x: ov?.x ?? 0, y: ov?.y ?? 0, sheetIndex: targetSheet });
-    },
-    [contextMenu, overrides, dispatch]
-  );
-
-  const handleAssignToSheet = useCallback(
-    (targetSheet: number) => {
-      if (!contextMenu) return;
-      dispatch({ type: 'ASSIGN_SHEET', key: contextMenu.key, sheetIndex: targetSheet });
-    },
-    [contextMenu, dispatch]
-  );
-
-  const handleRemoveFromSheet = useCallback(() => {
-    if (!contextMenu) return;
-    dispatch({ type: 'REMOVE_FROM_SHEET', key: contextMenu.key });
-  }, [contextMenu, dispatch]);
-
-  const handleExcludeFromOptimization = useCallback(() => {
-    if (!contextMenu) return;
-    onExcludeKeys([contextMenu.key]);
-  }, [contextMenu, onExcludeKeys]);
-
-  const selCount = selectedKeys.size;
+  const selected = [...selectedKeys].filter(key => placed.has(key));
+  const single = selected.length === 1 ? placed.get(selected[0])?.cut : undefined;
+  const pinned = selected.filter(key => overrides[key]?.pinned).length;
+  const active = menu && placed.get(menu.key);
+  function change(mode: Parameters<typeof placementChanges>[0]) {
+    setNotice('');
+    dispatch(placementChanges(mode, selectedKeys, sheets, overrides));
+  }
 
   return (
-    <div className="flex min-h-full flex-col overflow-hidden border border-[var(--line)] bg-white">
-
-      {/* ── Toolbar ─────────────────────────────────────────────────── */}
-      <div className="flex flex-shrink-0 items-center gap-1.5 border-b border-[var(--line)] bg-white px-3 py-2">
-
-        {/* Undo / Redo */}
-        <button
-          onClick={() => dispatch({ type: 'UNDO' })}
-          disabled={!canUndo}
-          title="Undo (Ctrl+Z)"
-          className="w-7 h-7 flex items-center justify-center rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 disabled:opacity-25 transition-colors text-base leading-none"
-        >↩</button>
-        <button
-          onClick={() => dispatch({ type: 'REDO' })}
-          disabled={!canRedo}
-          title="Redo (Ctrl+Y)"
-          className="w-7 h-7 flex items-center justify-center rounded text-slate-400 hover:text-slate-700 hover:bg-slate-100 disabled:opacity-25 transition-colors text-base leading-none"
-        >↪</button>
-
-        <div className="w-px h-4 bg-slate-200 mx-0.5" />
-
-        {/* Zoom */}
-        <div className="flex items-center overflow-hidden rounded border border-[var(--line)] bg-[#fafaf8] text-xs text-[var(--muted)]">
-          <button
-            onClick={() => setZoom(z => Math.max(0.25, parseFloat((z - 0.25).toFixed(2))))}
-            className="px-2 py-1 hover:bg-slate-100 hover:text-slate-800 transition-colors"
-          >−</button>
-          <span className="w-10 text-center text-slate-600 border-x border-slate-200 py-1 tabular-nums select-none">
-            {Math.round(zoom * 100)}%
-          </span>
-          <button
-            onClick={() => setZoom(z => Math.min(4, parseFloat((z + 0.25).toFixed(2))))}
-            className="px-2 py-1 hover:bg-slate-100 hover:text-slate-800 transition-colors"
-          >+</button>
+    <div className="layout-editor">
+      <div className="layout-toolbar">
+        <div className="layout-tools">
+          <button disabled={!canUndo} title="Undo (Ctrl+Z)" onClick={() => dispatch({ type: 'UNDO' })}>Undo</button>
+          <button disabled={!canRedo} title="Redo (Ctrl+Shift+Z)" onClick={() => dispatch({ type: 'REDO' })}>Redo</button>
+          <div className="layout-zoom">
+            <button disabled={zoom <= 0.5} aria-label="Zoom out" onClick={() => setZoom(zoom - 0.25)}>−</button>
+            <button title="Fit sheets" aria-label="Fit sheets" onClick={() => { setZoom(1); port.current?.scrollTo(0, 0); }}>
+              {Math.round(zoom * 100)}%
+            </button>
+            <button disabled={zoom >= 4} aria-label="Zoom in" onClick={() => setZoom(zoom + 0.25)}>+</button>
+          </div>
+          <button aria-pressed={panMode} title="Drag to pan, or use the middle mouse button" onClick={() => setPanMode(!panMode)}>Pan</button>
         </div>
-
-        {/* Selection actions */}
-        {selCount > 0 && (
+        <div className="layout-tools">
+          <button title="Discard pins and recalculate all sheets" onClick={onReoptimizeAll}>Reset</button>
+          <button className="layout-primary" title="Recalculate around pinned parts" onClick={onReoptimize}>Re-optimize</button>
+        </div>
+      </div>
+      <div className="layout-selection">
+        {!selected.length ? (
+          <span className="layout-help">
+            Select a part to inspect it. Drag a selected part to pin it. Shift-click to select more.
+          </span>
+        ) : (
           <>
-            <div className="w-px h-4 bg-slate-200 mx-0.5" />
-            <span className="text-xs text-slate-400 tabular-nums">{selCount} sel.</span>
-            <button
-              onClick={() => {
-                for (const key of selectedKeys) {
-                  for (const s of result.sheets) {
-                    const cut = s.cuts.find(c => c.instanceKey === key);
-                    if (cut) { dispatch({ type: 'ROTATE', key, cut, currentOverride: overrides[key] }); break; }
-                  }
-                }
-              }}
-              className="text-xs px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 hover:text-slate-800 transition-colors"
-            >Rotate</button>
-            <button
-              onClick={() => {
-                for (const key of selectedKeys) dispatch({ type: 'REMOVE_FROM_SHEET', key });
-                dispatch({ type: 'DESELECT_ALL' });
-              }}
-              className="text-xs px-2 py-1 rounded border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 hover:text-slate-800 transition-colors"
-            >Unplace</button>
-            <button
-              onClick={() => onExcludeKeys([...selectedKeys])}
-              className="text-xs px-2 py-1 rounded border border-red-100 bg-white hover:bg-red-50 text-red-500 hover:text-red-600 transition-colors"
-            >Delete</button>
+            <div className="layout-details" role="status">
+              {single ? (
+                <>
+                  <strong>{single.label}</strong>
+                  <span>{size(single.pw, single.ph, units)}</span>
+                  <span>X {dim(single.x, units)} · Y {dim(single.y, units)} {units}</span>
+                  {single.rot && <span>90°</span>}
+                </>
+              ) : <strong>{selected.length} selected</strong>}
+              {pinned > 0 && <span>{pinned} pinned</span>}
+            </div>
+            <div className="layout-tools">
+              <button title="Rotate 90° (R)" onClick={() => change('rotate')}>Rotate</button>
+              {pinned < selected.length && <button title="Pin position (P)" onClick={() => change('pin')}>Pin</button>}
+              {pinned > 0 && <button title="Release position (Shift+P)" onClick={() => change('unpin')}>Unpin</button>}
+              {selected.some(key => overrides[key]) && <button onClick={() => change('reset')}>Reset placement</button>}
+              <button title="Remove from this layout only" onClick={() => onExcludeKeys(selected)}>Exclude</button>
+              <button aria-label="Clear selection" title="Clear selection (Esc)" onClick={() => select([])}>×</button>
+            </div>
           </>
         )}
-
-        <div className="flex-1" />
-
-        {/* Conflict badge */}
-        {allConflictCount > 0 && (
-          <span className="text-xs text-amber-600 bg-amber-50 border border-amber-200 px-2 py-1 rounded-md tabular-nums">
-            ⚠ {allConflictCount} conflict{allConflictCount !== 1 ? 's' : ''}
-          </span>
-        )}
-
-        {/* Full reset — demoted */}
-        <button
-          onClick={onReoptimizeAll}
-          title="Re-run optimizer ignoring all pins"
-          className="text-xs text-slate-400 hover:text-slate-600 transition-colors px-1"
-        >Reset</button>
-
-        {/* Re-optimize — primary CTA */}
-        <button
-          onClick={onReoptimize}
-            className="rounded bg-[var(--accent)] px-2.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[var(--accent-dark)]"
-        >↻ Re-optimize</button>
+      </div>
+      {conflicts.size > 0 && (
+        <div role="alert" className="layout-warning">
+          <strong>{conflicts.size} {conflicts.size === 1 ? 'part needs' : 'parts need'} attention.</strong>
+          <span>Check spacing, edges and stock.</span>
+          <button onClick={() => select([...conflicts])}>Select conflicts</button>
+        </div>
+      )}
+      {notice && <div className="layout-warning" role="status">{notice}<button onClick={() => setNotice('')}>Dismiss</button></div>}
+      <div className="layout-port" ref={port} data-pan={panMode}
+        onPointerDownCapture={e => {
+          if (!e.isPrimary || (e.button !== 1 && (!panMode || e.button !== 0))) return;
+          if ((e.target as Element).closest('button')) return;
+          e.preventDefault();
+          e.stopPropagation();
+          const el = e.currentTarget;
+          pan.current = { x: el.scrollLeft + e.clientX, y: el.scrollTop + e.clientY };
+          el.setPointerCapture(e.pointerId);
+        }}
+        onPointerMove={e => {
+          if (pan.current) e.currentTarget.scrollTo(pan.current.x - e.clientX, pan.current.y - e.clientY);
+        }}
+        onLostPointerCapture={() => { pan.current = null; }}>
+        {layouts.map(({ sheet, cuts, issues, used }, i) => (
+          <div key={i} className="layout-sheet" style={{ width: Math.max(148, sheet.w * scale) }}>
+            <div className="sheet-heading">
+              <strong>Sheet {i + 1}</strong><span title={sheet.name}>{sheet.name}</span>
+            </div>
+            <SheetCanvas
+              sheet={sheet} sheetIndex={i} mergedCuts={cuts} overrides={overrides} selectedKeys={selectedKeys}
+              conflictKeys={issues} gridSize={gridSize} showLabels={showLabels} scale={scale}
+              units={units} margin={margin} onDrop={drop} onSelect={select} onMenu={openMenu}
+            />
+            <div className="sheet-size">{size(sheet.w, sheet.l, units)}</div>
+            <div className="sheet-footer">
+              {issues.size > 0 ? (
+                <button className="sheet-conflict" onClick={() => select([...issues])}>{issues.size} in conflict</button>
+              ) : (
+                <span>{used}% used</span>
+              )}
+              <button onClick={() => select(cuts.map(c => c.instanceKey))}>Select all</button>
+            </div>
+          </div>
+        ))}
       </div>
 
-      {/* ── Sheet grid — wrapping row layout on slate-100 surface ─── */}
-      <div className="overflow-auto bg-[#f3f3f0]">
-        <div className="flex min-w-fit flex-wrap gap-5 p-4">
-          {result.sheets.map((sheet, i) => {
-            const merged = mergedSheets[i];
-            const conflicts = conflictSets[i];
-            const metrics = sheetMetrics[i];
-            const canvasW = Math.round(sheet.w * scale);
-            const canvasH = Math.round(sheet.l * scale);
-
+      {unplaced.length > 0 && (
+        <details className="layout-tray layout-unplaced" open>
+          <summary>{unplaced.length} {unplaced.length === 1 ? 'part' : 'parts'} could not fit</summary>
+          {unplaced.map((part, j) => {
+            const key = (part as Partial<PlacedCut>).instanceKey;
             return (
-              <div key={i} className="flex flex-col">
-
-                {/* Sheet label */}
-                {result.sheets.length > 1 && (
-                  <div className="mb-1.5 flex items-center gap-1.5 text-[11px]">
-                    <span className="font-medium text-slate-500">Sheet {i + 1}</span>
-                    {sheet.name && <span className="text-slate-400">{sheet.name}</span>}
-                  </div>
-                )}
-
-                {/* Canvas — shadow lifts it off the surface */}
-                <div
-                  ref={el => { sheetRefs.current[i] = el; }}
-                  style={{ width: canvasW, height: canvasH }}
-                  className={`shadow-sm ring-1 select-none flex-shrink-0 transition-shadow ${
-                    draggingKey && dropTargetSheet === i
-                      ? 'ring-2 ring-[var(--accent)] shadow-[#edc8b4]'
-                      : 'ring-slate-300/60'
-                  }`}
-                >
-                  <SheetCanvas
-                    sheet={sheet}
-                    sheetIndex={i}
-                    mergedCuts={merged}
-                    overrides={overrides}
-                    selectedKeys={selectedKeys}
-                    conflictKeys={conflicts}
-                    gridSize={gridSize}
-                    showLabels={showLabels}
-                    scale={scale}
-                    onPartDrop={handlePartDrop}
-                    onPartSelect={handlePartSelect}
-                    onPartInfo={handlePartInfo}
-                    onRubberBandSelect={handleRubberBandSelect}
-                    onContextMenu={handleContextMenu}
-                    onStageClick={handleStageClick}
-                    onPartDragStart={(key) => { setDraggingKey(key); setDropTargetSheet(null); }}
-                    onPartDragEnd={() => { setDraggingKey(null); setDropTargetSheet(null); }}
-                  />
-                </div>
-
-                {/* Per-sheet info strip */}
-                <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400 select-none" style={{ maxWidth: canvasW }}>
-                  {result.sheets.length === 1 && sheet.name && (
-                    <span className="font-medium text-slate-500">{sheet.name}</span>
-                  )}
-                  <span className="tabular-nums">{sheet.w}&quot; × {sheet.l}&quot;</span>
-
-                  {/* Utilization bar */}
-                  <div className="flex items-center gap-1">
-                    <div className="w-12 h-1 bg-slate-300 rounded-full overflow-hidden">
-                      <div
-                        className={`h-full rounded-full ${
-                          metrics.utilPct >= 80 ? 'bg-emerald-500'
-                            : metrics.utilPct >= 50 ? 'bg-yellow-400'
-                            : 'bg-slate-400'
-                        }`}
-                        style={{ width: `${metrics.utilPct}%` }}
-                      />
-                    </div>
-                    <span className="tabular-nums">{metrics.utilPct}%</span>
-                  </div>
-
-                  {metrics.pinnedCount > 0 && (
-                    <span className="text-[var(--accent-dark)]">⊕ {metrics.pinnedCount}</span>
-                  )}
-                  {metrics.conflictCount > 0 && (
-                    <span className="text-red-500">⚠ {metrics.conflictCount}</span>
-                  )}
-
-                  <button
-                    onClick={() => dispatch({ type: 'SELECT', keys: merged.map(c => c.instanceKey), additive: false })}
-                    className="ml-auto text-slate-400 hover:text-slate-600 transition-colors"
-                  >Select all</button>
-                </div>
+              <div key={key ?? j}>
+                <span>{part.label}</span><span>{size(part.w, part.l, units)}</span>
+                {key && <button onClick={() => onExcludeKeys([key])}>Exclude</button>}
               </div>
             );
           })}
-        </div>
-      </div>
-
-      {/* ── Unplaced staging tray ──────────────────────────────────── */}
-      {result.unplaced.length > 0 && (
-        <div className="border-t border-amber-200 bg-amber-50 flex-shrink-0">
-          <button
-            onClick={() => setUnplacedOpen(o => !o)}
-            className="w-full flex items-center gap-2 px-4 py-2.5 text-xs text-amber-700 hover:text-amber-800 transition-colors"
-          >
-            <span>⚠</span>
-            <span className="font-medium">
-              {result.unplaced.length} part{result.unplaced.length !== 1 ? 's' : ''} didn&apos;t fit
-            </span>
-            <svg
-              viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2"
-              className={`w-3 h-3 ml-auto text-amber-400 transition-transform duration-200 ${unplacedOpen ? 'rotate-180' : ''}`}
-            >
-              <path d="M4 6l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          </button>
-
-          {unplacedOpen && (
-            <div className="px-4 pb-3 flex flex-wrap gap-1.5">
-              {result.unplaced.map((p, j) => {
-                const instanceKey = (p as typeof p & { instanceKey?: PartInstanceKey }).instanceKey;
-                return (
-                  <div
-                    key={instanceKey ?? `${p.id}-${j}`}
-                    className="flex items-center gap-1.5 px-2.5 py-1 bg-white border border-amber-200 rounded-full text-[11px] text-amber-700"
-                  >
-                    <span className="font-medium">{p.label}</span>
-                    <span className="text-amber-300">·</span>
-                    <span className="text-amber-500 tabular-nums">{p.l}×{p.w}</span>
-                    {instanceKey && (
-                      <>
-                        <span className="text-amber-300">·</span>
-                        <button
-                          onClick={() => onExcludeKeys([instanceKey])}
-                          className="text-amber-600 hover:text-amber-800 underline underline-offset-2"
-                        >
-                          Delete
-                        </button>
-                      </>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+        </details>
       )}
-
-      {/* ── Excluded tray ─────────────────────────────────────────── */}
       {excludedCuts.length > 0 && (
-        <div className="border-t border-rose-200 bg-rose-50 flex-shrink-0">
-          <button
-            onClick={() => setExcludedOpen(o => !o)}
-            className="w-full flex items-center gap-2 px-4 py-2.5 text-xs text-rose-700 hover:text-rose-800 transition-colors"
-          >
-            <span>✕</span>
-            <span className="font-medium">
-              {excludedCuts.length} part{excludedCuts.length !== 1 ? 's' : ''} removed from optimization
-            </span>
-            <svg
-              viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2"
-              className={`w-3 h-3 ml-auto text-rose-400 transition-transform duration-200 ${excludedOpen ? 'rotate-180' : ''}`}
-            >
-              <path d="M4 6l4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          </button>
-
-          {excludedOpen && (
-            <div className="px-4 pb-3 space-y-2">
-              <div className="flex justify-end">
-                <button
-                  onClick={onRestoreAllExcluded}
-                  className="text-[11px] text-rose-600 hover:text-rose-800 underline underline-offset-2"
-                >
-                  Restore all
-                </button>
-              </div>
-              <div className="flex flex-wrap gap-1.5">
-                {excludedCuts.map((p) => (
-                  <button
-                    key={p.instanceKey}
-                    onClick={() => onRestoreExcludedKey(p.instanceKey)}
-                    className="flex items-center gap-1.5 px-2.5 py-1 bg-white border border-rose-200 rounded-full text-[11px] text-rose-700 hover:bg-rose-100 transition-colors"
-                  >
-                    <span className="font-medium">{p.label}</span>
-                    <span className="text-rose-300">·</span>
-                    <span className="text-rose-500 tabular-nums">{p.l}×{p.w}</span>
-                    <span className="text-rose-400">Restore</span>
-                  </button>
-                ))}
-              </div>
+        <details className="layout-tray" open>
+          <summary>{excludedCuts.length} excluded</summary>
+          <button onClick={onRestoreAllExcluded}>Restore all</button>
+          {excludedCuts.map(part => (
+            <div key={part.instanceKey}>
+              <span>{part.label}</span><span>{size(part.w, part.l, units)}</span>
+              <button onClick={() => onRestoreExcludedKey(part.instanceKey)}>Restore</button>
             </div>
-          )}
+          ))}
+        </details>
+      )}
+      {stock.size > 0 && (
+        <div className="layout-tray">
+          <strong>Materials needed</strong>
+          {[...stock].map(([key, { sheet, count }]) => (
+            <div key={key}>
+              <span>{sheet.name}{sheet.mat && !sheet.name.includes(sheet.mat) && ` · ${sheet.mat}`}</span>
+              <span>{size(sheet.w, sheet.l, units)}{sheet.t > 0 && ` · ${dim(sheet.t, units)} ${units} thick`}</span>
+              <strong>× {count}</strong>
+            </div>
+          ))}
         </div>
       )}
-
-      {/* ── Materials summary ─────────────────────────────────────── */}
-      {(() => {
-        const tally = new Map<string, { w: number; l: number; name: string; count: number }>();
-        for (const sheet of result.sheets) {
-          const key = `${sheet.name}__${sheet.w}__${sheet.l}`;
-          const existing = tally.get(key);
-          if (existing) existing.count++;
-          else tally.set(key, { name: sheet.name, w: sheet.w, l: sheet.l, count: 1 });
-        }
-        const rows = [...tally.values()];
-        return (
-          <div className="border-t border-slate-200 bg-[#fafaf8] px-4 py-2.5 flex-shrink-0">
-            <div className="mb-1.5 text-[10px] text-slate-400">Materials needed</div>
-            <div className="space-y-1">
-              {rows.map((r, i) => (
-                <div key={i} className="flex items-baseline justify-between text-xs">
-                  <span className="text-slate-600 font-medium truncate pr-2">{r.name}</span>
-                  <span className="text-slate-400 tabular-nums shrink-0">
-                    {r.w}&quot; × {r.l}&quot;
-                    <span className="ml-2 font-semibold text-slate-600">× {r.count}</span>
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-        );
-      })()}
-
-      {/* Context menu */}
-      {contextMenu && (
+      {menu && active && (
         <ContextMenu
-          clientX={contextMenu.clientX}
-          clientY={contextMenu.clientY}
-          isPinned={overrides[contextMenu.key]?.pinned ?? false}
-          sheetCount={result.sheets.length}
-          currentSheetIndex={contextMenu.sheetIndex}
-          onClose={() => setContextMenu(null)}
-          onRotate={handleRotate}
-          onPin={handlePin}
-          onUnpin={handleUnpin}
-          onMoveToSheet={handleMoveToSheet}
-          onAssignToSheet={handleAssignToSheet}
-          onRemoveFromSheet={handleRemoveFromSheet}
-          onExcludeFromOptimization={handleExcludeFromOptimization}
+          clientX={menu.x} clientY={menu.y} isPinned={!!overrides[menu.key]?.pinned}
+          sheetCount={sheets.length} currentSheetIndex={active.index}
+          onClose={() => setMenu(null)}
+          onRotate={() => change('rotate')} onPin={() => change('pin')} onUnpin={() => change('unpin')}
+          onMoveToSheet={i => move(active.cut, i, active.cut.x, active.cut.y)}
+          onAssignToSheet={i => move(active.cut, i, active.cut.x, active.cut.y, false)}
+          onRemoveFromSheet={() => change('reset')}
+          onExcludeFromOptimization={() => onExcludeKeys([menu.key])}
         />
       )}
-
-      {/* Part info overlay — appears on single-part click */}
-      {partOverlay && selectedKeys.size === 1 && (() => {
-        const cut = findPlacedCut(partOverlay.key);
-        if (!cut) return null;
-        const x = Math.min(partOverlay.clientX + 14, (typeof window !== 'undefined' ? window.innerWidth : 9999) - 200);
-        const y = Math.min(partOverlay.clientY + 14, (typeof window !== 'undefined' ? window.innerHeight : 9999) - 120);
-        return (
-          <div
-            style={{ position: 'fixed', left: x, top: y, zIndex: 9000 }}
-            className="pointer-events-none bg-white border border-slate-200 rounded-lg shadow-lg px-3 py-2.5 text-xs min-w-[140px]"
-          >
-            <div className="font-semibold text-slate-800 mb-1">{cut.label}</div>
-            <div className="text-slate-500 tabular-nums">{cut.pw}&quot; × {cut.ph}&quot;</div>
-            {cut.rot && <div className="text-indigo-400 mt-0.5">rotated 90°</div>}
-            <div className="text-slate-300 mt-1 tabular-nums">at {cut.x.toFixed(2)}&quot;, {cut.y.toFixed(2)}&quot;</div>
-          </div>
-        );
-      })()}
     </div>
   );
 }

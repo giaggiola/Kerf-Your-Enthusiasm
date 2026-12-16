@@ -17,51 +17,31 @@ interface KeyboardHandlers {
 export function useKeyboardShortcuts(handlers: KeyboardHandlers) {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // Don't fire inside text inputs
-      const target = e.target as HTMLElement;
+      const target = e.target;
       if (
-        target.tagName === 'INPUT' ||
-        target.tagName === 'TEXTAREA' ||
-        target.tagName === 'SELECT' ||
-        target.isContentEditable
+        e.defaultPrevented || e.isComposing || e.altKey ||
+        document.querySelector('dialog[open], [aria-modal="true"]') ||
+        !(target instanceof HTMLElement || target instanceof SVGElement) ||
+        target.closest('input, textarea, select, [contenteditable], [role="textbox"]')
       ) return;
 
-      const ctrl = e.ctrlKey || e.metaKey;
-
-      if (ctrl && e.key === 'z') {
-        e.preventDefault();
-        handlers.onUndo();
-        return;
-      }
-      if (ctrl && (e.key === 'y' || (e.shiftKey && e.key === 'z'))) {
-        e.preventDefault();
-        handlers.onRedo();
-        return;
-      }
-      if (ctrl && e.key === 'a') {
-        e.preventDefault();
-        handlers.onSelectAll();
-        return;
-      }
-
-      switch (e.key) {
-        case 'r':
-        case 'R':
-          handlers.onRotate();
-          break;
-        case 'Delete':
-        case 'Backspace':
-          handlers.onDelete();
-          break;
-        case 'Escape':
-          handlers.onEscape();
-          break;
-        case 'p':
-        case 'P':
+      const key = e.key.toLowerCase();
+      if (e.ctrlKey || e.metaKey) {
+        if (key === 'z' && e.shiftKey || key === 'y') handlers.onRedo();
+        else if (key === 'z') handlers.onUndo();
+        else if (key === 'a') handlers.onSelectAll();
+        else return; // Keep native browser shortcuts, including Print and Reload.
+      } else {
+        if (e.repeat) return;
+        if (key === 'r') handlers.onRotate();
+        else if (key === 'delete' || key === 'backspace') handlers.onDelete();
+        else if (key === 'escape') handlers.onEscape();
+        else if (key === 'p') {
           if (e.shiftKey) handlers.onUnpin();
           else handlers.onPin();
-          break;
+        } else return;
       }
+      e.preventDefault();
     };
 
     window.addEventListener('keydown', onKeyDown);
