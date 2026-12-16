@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { and, eq, inArray } from 'drizzle-orm';
+import { nextRevision } from '@/server/write-project';
 import { db } from '@/db';
 import { cuts, projects } from '@/db/schema';
 import { getSession, unauthorized } from '@/lib/session';
@@ -111,7 +112,15 @@ export async function PUT(
           Math.abs((old.thickness ?? 0) - part.thickness) > 1e-9
         );
       });
-    const updatedAt = new Date();
+    for (const part of incoming) {
+      const old = byId.get(part.id);
+      if ((old?.stepFileId || old?.stepSessionId) &&
+          (Math.abs(old.length - part.length) > 1e-9 ||
+           Math.abs(old.width - part.width) > 1e-9 ||
+           Math.abs((old.thickness ?? 0) - part.thickness) > 1e-9))
+        return { error: 'Reimport the selected face to change CAD dimensions.', status: 400 };
+    }
+    const updatedAt = nextRevision(project.updatedAt);
     await tx
       .update(projects)
       .set({
@@ -127,10 +136,9 @@ export async function PUT(
       })
       .where(eq(projects.id, id));
     await tx.delete(cuts).where(eq(cuts.projectId, id));
-    if (incoming.length)
-      await tx
-        .insert(cuts)
-        .values(incoming.map((part, sortOrder) => ({ ...part, sortOrder })));
+    const values = incoming.map((part, sortOrder) => ({ ...part, sortOrder }));
+    for (let i = 0; i < values.length; i += 1000)
+      await tx.insert(cuts).values(values.slice(i, i + 1000));
     return { updatedAt: updatedAt.toISOString(), status: 200 };
   });
   return NextResponse.json(result, { status: result.status });

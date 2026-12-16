@@ -66,6 +66,30 @@ test('PostgreSQL persistence and authentication', async (t) => {
       assert.equal(updated.layoutHasActive, false);
     });
 
+    await t.test('layout writes serialize and roll back the whole edit on failure', async () => {
+      const { writeProject, ProjectError } = await import('../server/write-project');
+      const part = { id: randomUUID(), label: 'Shelf', l: 800, w: 300, qty: 2 };
+      const input = { name: 'Original', cuts: [part], stocks: [{ name: 'Sheet', l: 800, w: 600, qty: 1 }] };
+      const created = await writeProject(userId, input);
+      const revision = created.updatedAt.toISOString();
+      const results = await Promise.allSettled(['A', 'B'].map(name =>
+        writeProject(userId, { ...input, name, updatedAt: revision }, created.id)));
+      assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+      assert.ok(results.some(result => result.status === 'rejected' &&
+        result.reason instanceof ProjectError && result.reason.status === 409));
+      const before = await writeProject(userId, { stepActiveFileId: null }, created.id);
+      const occupied = await writeProject(userId, { name: 'Other', cuts: [{ ...part, id: randomUUID() }] });
+      await assert.rejects(writeProject(userId, {
+        name: 'Partial write', stocks: [], cuts: [{ ...part, id: occupied.cuts[0].id }],
+      }, created.id));
+      const after = await writeProject(userId, { stepActiveFileId: null }, created.id);
+      assert.deepEqual(after, before);
+      assert.equal(after.stocks.length, 1);
+      assert.equal(after.cuts[0].id, part.id);
+      await assert.rejects(writeProject(randomUUID(), { name: 'Different owner' }, created.id),
+        (error: unknown) => error instanceof ProjectError && error.status === 404);
+    });
+
     await t.test('foreign keys reject orphaned project data', async () => {
       await assert.rejects(
         db.insert(cuts).values({ projectId: randomUUID(), label: 'Orphan', length: 10, width: 10 }),

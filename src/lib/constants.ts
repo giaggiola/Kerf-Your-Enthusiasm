@@ -59,3 +59,6 @@ export const FRACTION_REFERENCE = [
 ] as const;
 
 export const PHI = 1.618;
+
+/** Maximum number of individual parts per interactive layout, including assembly copies. */
+export const MAX_LAYOUT_PARTS = 5000;

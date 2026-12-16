@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession, unauthorized } from '@/lib/session';
 import { db } from '@/db';
-import { projects, cuts } from '@/db/schema';
+import { projects, cuts, projectStepFiles } from '@/db/schema';
 import { eq, and, max } from 'drizzle-orm';
+import { nextRevision } from '@/server/write-project';
 import { getStepCutDedupKey } from '@/server/projects';
 
 export async function POST(
@@ -13,6 +14,10 @@ export async function POST(
   if (!session) return unauthorized();
   const { id } = await params;
 
+  const body = await request.json().catch(() => null);
+  if (!Array.isArray(body?.cuts) || body.cuts.length > 10000) {
+    return NextResponse.json({ error: 'Invalid cut list.' }, { status: 400 });
+  }
   return db.transaction(async (tx) => {
     // Verify ownership
     const [project] = await tx
@@ -24,7 +29,6 @@ export async function POST(
       return NextResponse.json({ error: 'Not found' }, { status: 404 });
     }
 
-    const body = await request.json();
     const newCuts: {
       label: string;
       l: number;
@@ -41,6 +45,17 @@ export async function POST(
 
     if (!newCuts.length) {
       return NextResponse.json({ added: 0 });
+    }
+
+    const sources = await tx.select({ id: projectStepFiles.id }).from(projectStepFiles)
+      .where(eq(projectStepFiles.projectId, id));
+    const sourceIds = new Set(sources.map(file => file.id));
+    if (newCuts.some(c => !c || typeof c.label !== 'string' ||
+      !Number.isInteger(c.qty) || c.qty < 1 || c.qty > 2147483647 ||
+      ![c.l, c.w].every(n => Number.isFinite(n) && n > 0) ||
+      !Number.isFinite(c.t ?? 0) || (c.t ?? 0) < 0 ||
+      (c.stepFileId && !sourceIds.has(c.stepFileId)))) {
+      return NextResponse.json({ error: 'Check the part dimensions, quantity and STEP source.' }, { status: 400 });
     }
 
     const existingStepCuts = await tx.query.cuts.findMany({
@@ -87,8 +102,7 @@ export async function POST(
 
     const startOrder = (maxOrder ?? -1) + 1;
 
-    await tx.insert(cuts).values(
-      dedupedCuts.map((c, i) => ({
+    const values = dedupedCuts.map((c, i) => ({
         projectId: id,
         label: c.label,
         length: c.l,
@@ -102,13 +116,14 @@ export async function POST(
         stepBodyIndex: c.stepBodyIndex ?? null,
         stepFaceIndex: c.stepFaceIndex ?? null,
         sortOrder: startOrder + i,
-      })),
-    );
+      }));
+    for (let i = 0; i < values.length; i += 1000)
+      await tx.insert(cuts).values(values.slice(i, i + 1000));
 
     await tx
       .update(projects)
       .set({
-        updatedAt: new Date(),
+        updatedAt: nextRevision(project.updatedAt),
         layoutHasActive: false,
         layoutOverrides: '{}',
         layoutExcludedKeys: '[]',

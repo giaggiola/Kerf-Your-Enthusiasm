@@ -6,30 +6,7 @@ import { eq, and } from 'drizzle-orm';
 import { deletePersistedProjectStepDirectory } from '@/server/project-step-files';
 import { dedupeStepCuts, serializeProjectDetail } from '@/server/projects';
 
-type ProjectCutInput = {
-  id?: string | null;
-  label: string;
-  l: number;
-  w: number;
-  t?: number;
-  qty: number;
-  mat: string;
-  group?: string;
-  stepFileId?: string | null;
-  stepSessionId?: string | null;
-  stepBodyIndex?: number | null;
-  stepFaceIndex?: number | null;
-};
-
-type ProjectStockInput = {
-  id?: string | null;
-  name: string;
-  l: number;
-  w: number;
-  t?: number;
-  qty: number;
-  mat: string;
-};
+import { ProjectError, writeProject } from '@/server/write-project';
 
 export async function GET(
   request: NextRequest,
@@ -40,11 +17,21 @@ export async function GET(
 
   const { id } = await params;
 
+  if (request.nextUrl.searchParams.get('view') === 'parts') {
+    const data = await db.query.projects.findFirst({
+      where: and(eq(projects.id, id), eq(projects.userId, session.user.id)),
+      columns: { id: true, name: true, units: true, updatedAt: true },
+      with: { cuts: { orderBy: cuts.sortOrder }, stepFiles: { columns: { id: true, filename: true } } },
+    });
+    if (!data) return NextResponse.json({ error: 'Not found' }, { status: 404 });
+    return NextResponse.json({ ...data, cuts: dedupeStepCuts(data.cuts) });
+  }
+
   const project = await db.query.projects.findFirst({
     where: and(eq(projects.id, id), eq(projects.userId, session.user.id)),
     with: {
-      stocks: true,
-      cuts: true,
+      stocks: { orderBy: stocks.sortOrder },
+      cuts: { orderBy: cuts.sortOrder },
       stepFiles: true,
     },
   });
@@ -64,99 +51,19 @@ export async function PUT(
   if (!session) return unauthorized();
 
   const { id } = await params;
-  const body = await request.json();
-
-  // Verify ownership
-  const existing = await db.query.projects.findFirst({
-    where: and(eq(projects.id, id), eq(projects.userId, session.user.id)),
-  });
-
-  if (!existing) {
-    return NextResponse.json({ error: 'Not found' }, { status: 404 });
-  }
-
-  // Update project metadata
-  await db
-    .update(projects)
-    .set({
-      name: body.name ?? existing.name,
-      description: body.description ?? existing.description,
-      kerf: body.kerf ?? existing.kerf,
-      units: body.units ?? existing.units,
-      groupMultipliers: body.groupMultipliers !== undefined
-        ? JSON.stringify(body.groupMultipliers)
-        : existing.groupMultipliers,
-      layoutOverrides: body.layoutOverrides !== undefined
-        ? JSON.stringify(body.layoutOverrides)
-        : existing.layoutOverrides,
-      layoutExcludedKeys: body.layoutExcludedKeys !== undefined
-        ? JSON.stringify(body.layoutExcludedKeys)
-        : existing.layoutExcludedKeys,
-      layoutPadding: body.layoutPadding ?? existing.layoutPadding,
-      layoutHasActive: body.layoutHasActive ?? existing.layoutHasActive,
-      stepActiveFileId: body.stepActiveFileId ?? existing.stepActiveFileId,
-      updatedAt: new Date(),
-    })
-    .where(eq(projects.id, id))
-    .returning();
-
-  // If stocks were provided, replace them
-  if (body.stocks) {
-    await db.delete(stocks).where(eq(stocks.projectId, id));
-    if (body.stocks.length) {
-      await db.insert(stocks).values(
-        (body.stocks as ProjectStockInput[]).map((s, i: number) => ({
-          id: s.id ?? crypto.randomUUID(),
-          projectId: id,
-          name: s.name,
-          length: s.l,
-          width: s.w,
-          thickness: s.t ?? 0,
-          quantity: s.qty,
-          material: s.mat,
-          sortOrder: i,
-        }))
-      );
+  try {
+    const body = await request.json().catch(() => null);
+    const updated = await writeProject(session.user.id, body, id);
+    if (request.nextUrl.searchParams.get('view') === 'revision' ||
+        Object.keys(body).every(key => key === 'stepActiveFileId')) {
+      return NextResponse.json({ updatedAt: updated.updatedAt });
     }
+    return NextResponse.json(await serializeProjectDetail(updated));
+  } catch (error) {
+    if (error instanceof ProjectError)
+      return NextResponse.json({ error: error.message }, { status: error.status });
+    throw error;
   }
-
-  // If cuts were provided, replace them
-  if (body.cuts) {
-    const dedupedCuts = dedupeStepCuts(body.cuts as ProjectCutInput[]);
-    await db.delete(cuts).where(eq(cuts.projectId, id));
-    if (dedupedCuts.length) {
-      await db.insert(cuts).values(
-        dedupedCuts.map((c, i: number) => ({
-          id: c.id ?? crypto.randomUUID(),
-          projectId: id,
-          label: c.label,
-          length: c.l,
-          width: c.w,
-          thickness: c.t ?? 0,
-          quantity: c.qty,
-          material: c.mat || '',
-          groupName: c.group || '',
-          stepFileId: c.stepFileId ?? null,
-          stepSessionId: c.stepSessionId ?? null,
-          stepBodyIndex: c.stepBodyIndex ?? null,
-          stepFaceIndex: c.stepFaceIndex ?? null,
-          sortOrder: i,
-        }))
-      );
-    }
-  }
-
-  // Fetch complete project
-  const completeProject = await db.query.projects.findFirst({
-    where: eq(projects.id, id),
-    with: {
-      stocks: true,
-      cuts: true,
-      stepFiles: true,
-    },
-  });
-
-  return NextResponse.json(completeProject ? await serializeProjectDetail(completeProject) : null);
 }
 
 export async function DELETE(
