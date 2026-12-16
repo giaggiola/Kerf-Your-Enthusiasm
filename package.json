@@ -24,13 +24,13 @@
     "benchmark:optimizer": "tsx --tsconfig tsconfig.json scripts/benchmark-optimizer.ts"
   },
   "dependencies": {
-    "@next/env": "^16.2.12",
-    "better-auth": "^1.6.25",
+    "@next/env": "^16.5.2",
+    "better-auth": "^1.7.30",
     "drizzle-orm": "^0.45.2",
     "jspdf": "^4.2.1",
     "jszip": "^3.10.1",
     "maxrects-packer": "^2.7.3",
-    "next": "16.2.12",
+    "next": "16.5.2",
     "postgres": "^3.4.9",
     "react": "19.2.8",
     "react-dom": "19.2.8",

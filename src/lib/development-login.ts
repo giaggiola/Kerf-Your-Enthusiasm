@@ -26,7 +26,7 @@ export function developmentLogin() {
           name: 'Development',
           email: DEVELOPMENT_EMAIL,
           emailVerified: true,
-        });
+        }, { method: 'development-login' });
         const session = await adapter.createSession(user.id, true);
         await setSessionCookie(ctx, { user, session }, true);
         return ctx.json({ success: true });
