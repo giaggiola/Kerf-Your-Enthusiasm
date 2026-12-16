@@ -6,10 +6,11 @@ import { projectStepFiles, projects } from '@/db/schema';
 import { getSession, unauthorized } from '@/lib/session';
 import {
   cacheStepSession,
+  deletePersistedProjectStepFile,
   persistProjectStepFile,
   stringifyPersistedStepBodyState,
 } from '@/server/project-step-files';
-import { FASTAPI } from '@/app/api/v1/step/_utils';
+import { stepFetch, stepBackendUnavailable } from '@/app/api/v1/step/_utils';
 
 export async function POST(
   request: NextRequest,
@@ -36,24 +37,14 @@ export async function POST(
     return NextResponse.json({ detail: 'Files must be .step or .stp' }, { status: 400 });
   }
 
-  const buffer = Buffer.from(await file.arrayBuffer());
-  const stepFileId = crypto.randomUUID();
-  const persisted = await persistProjectStepFile({
-    projectId: id,
-    stepFileId,
-    filename: file.name,
-    buffer,
-  });
-
-  const upstreamFormData = new FormData();
-  upstreamFormData.append(
-    'file',
-    new File([new Uint8Array(buffer)], file.name, { type: file.type || 'application/octet-stream' })
-  );
-  const upstream = await fetch(`${FASTAPI}/session/upload`, {
-    method: 'POST',
-    body: upstreamFormData,
-  });
+  // The upload is already a File. Pass it through without duplicating its
+  // buffer or writing a permanent copy of a file that might fail parsing.
+  let upstream: Response;
+  try {
+    upstream = await stepFetch(session.user.id, '/session/upload', { method: 'POST', body: formData });
+  } catch {
+    return stepBackendUnavailable('STEP backend unavailable');
+  }
   if (!upstream.ok) {
     const errorPayload = await upstream.json().catch(() => ({ detail: 'STEP upload failed' }));
     return NextResponse.json(errorPayload, { status: upstream.status });
@@ -63,33 +54,39 @@ export async function POST(
     session_id: string;
     bodies: unknown[];
   };
-  cacheStepSession(stepFileId, uploadPayload.session_id);
-
-  const [{ maxOrder }] = await db
-    .select({ maxOrder: max(projectStepFiles.sortOrder) })
-    .from(projectStepFiles)
-    .where(eq(projectStepFiles.projectId, id));
-
-  await db.insert(projectStepFiles).values({
-    id: stepFileId,
-    projectId: id,
-    filename: file.name,
-    storagePath: persisted.storagePath,
-    fileHash: persisted.fileHash,
-    fileSize: persisted.fileSize,
-    bodyState: stringifyPersistedStepBodyState([]),
-    selectedBodyIndex: 0,
-    sortOrder: (maxOrder ?? -1) + 1,
-    createdAt: new Date(),
-    updatedAt: new Date(),
+  const stepFileId = crypto.randomUUID();
+  const persisted = await persistProjectStepFile({
+    projectId: id, stepFileId, filename: file.name, buffer: Buffer.from(await file.arrayBuffer()),
   });
+
+  let sortOrder: number;
+  try {
+    sortOrder = await db.transaction(async (tx) => {
+      await tx.select({ id: projects.id }).from(projects).where(eq(projects.id, id)).for('update');
+      const [{ maxOrder }] = await tx
+        .select({ maxOrder: max(projectStepFiles.sortOrder) })
+        .from(projectStepFiles)
+        .where(eq(projectStepFiles.projectId, id));
+      const order = (maxOrder ?? -1) + 1;
+      await tx.insert(projectStepFiles).values({
+        id: stepFileId, projectId: id, filename: file.name, ...persisted,
+        bodyState: stringifyPersistedStepBodyState([]), selectedBodyIndex: 0, sortOrder: order,
+      });
+      return order;
+    });
+  } catch (error) {
+    await deletePersistedProjectStepFile(persisted.storagePath);
+    await stepFetch(session.user.id, `/session/${uploadPayload.session_id}`, { method: 'DELETE' }).catch(() => {});
+    throw error;
+  }
+  cacheStepSession(stepFileId, uploadPayload.session_id);
 
   return NextResponse.json({
     id: stepFileId,
     filename: file.name,
     fileSize: persisted.fileSize,
     selectedBodyIndex: 0,
-    sortOrder: (maxOrder ?? -1) + 1,
+    sortOrder,
     bodyState: [],
     sessionId: uploadPayload.session_id,
     bodies: uploadPayload.bodies ?? [],

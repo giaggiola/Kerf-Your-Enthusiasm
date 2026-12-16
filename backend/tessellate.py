@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from OCP.BRep import BRep_Tool
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.TopAbs import TopAbs_REVERSED
 from OCP.TopLoc import TopLoc_Location
 
 
@@ -20,7 +21,7 @@ def tessellate_body(cq_shape, linear_deflection: float = 0.3) -> list[dict]:
     the same order used by step_loader._enumerate_faces.
     """
     # Tessellate the whole solid in one shot (much faster than face-by-face)
-    BRepMesh_IncrementalMesh(cq_shape.wrapped, linear_deflection, False, 0.5, True).Perform()
+    BRepMesh_IncrementalMesh(cq_shape.wrapped, linear_deflection, False, 0.5, True)  # constructor runs Perform()
 
     face_meshes = []
 
@@ -47,11 +48,7 @@ def tessellate_body(cq_shape, linear_deflection: float = 0.3) -> list[dict]:
         # Extract triangles as 0-based indices
         # Use DoubleSide in Three.js so winding order doesn't matter for display,
         # but we still flip reversed faces so computeVertexNormals() points outward.
-        try:
-            from OCP.TopAbs import TopAbs_Orientation
-            is_reversed = occ_face.Orientation() == TopAbs_Orientation.TopAbs_REVERSED
-        except Exception:
-            is_reversed = False
+        is_reversed = occ_face.Orientation() == TopAbs_REVERSED
 
         indices: list[int] = []
         for i in range(1, tri.NbTriangles() + 1):

@@ -19,7 +19,8 @@ from OCP.TDataStd import TDataStd_Name
 from OCP.TDF import TDF_Label, TDF_LabelSequence
 from OCP.TDocStd import TDocStd_Document
 from OCP.TCollection import TCollection_ExtendedString
-from OCP.TopAbs import TopAbs_ShapeEnum
+from OCP.TopAbs import TopAbs_ShapeEnum, TopAbs_REVERSED
+from OCP.TopLoc import TopLoc_Location
 from OCP.XCAFDoc import XCAFDoc_DocumentTool
 
 
@@ -60,7 +61,8 @@ def _build_brep_name_map(reader: STEPCAFControl_Reader) -> dict[tuple, str]:
     used inside the XCAF tree — their bounding boxes match exactly.
     """
     step_reader = reader.Reader()
-    step_reader.TransferRoots()
+    # STEPCAFControl has already transferred the roots. Transferring again
+    # duplicates work and can duplicate the root shapes.
     compound = step_reader.OneShape()
     if compound.IsNull():
         return {}
@@ -94,11 +96,17 @@ def _collect_bodies(
     counter: list,
     parent_path: list[str],
     brep_name_map: dict,
+    parent_location: TopLoc_Location | None = None,
 ) -> None:
     name = _read_label_name(label)
     occ_shape = shape_tool.GetShape_s(label)
     if occ_shape.IsNull():
         return
+
+    # GetShape includes this component's own location, but children read
+    # from its shared definition are relative to that component.
+    if parent_location is not None:
+        occ_shape = occ_shape.Moved(parent_location)
 
     # If this is a reference (instance), follow it to its definition
     if shape_tool.IsReference_s(label):
@@ -106,14 +114,15 @@ def _collect_bodies(
         if shape_tool.GetReferredShape_s(label, ref):
             ref_name = _read_label_name(ref)
             # Prefer the instance's own name; fall back to the definition's name
-            instance_name = name or ref_name or f"Body_{counter[0]}"
+            # CAD exporters often assign sequential numeric occurrence IDs.
+            instance_name = (ref_name if name.isdecimal() and ref_name else name) or ref_name or f"Body_{counter[0]}"
 
             if shape_tool.IsAssembly_s(ref):
                 new_path = parent_path + [instance_name]
                 sub_labels = TDF_LabelSequence()
                 shape_tool.GetComponents_s(ref, sub_labels, False)
                 for k in range(1, sub_labels.Size() + 1):
-                    _collect_bodies(sub_labels.Value(k), shape_tool, bodies, counter, new_path, brep_name_map)
+                    _collect_bodies(sub_labels.Value(k), shape_tool, bodies, counter, new_path, brep_name_map, occ_shape.Location())
             else:
                 _collect_solid(ref, occ_shape, instance_name, shape_tool, bodies, counter, parent_path, brep_name_map)
         return
@@ -136,7 +145,7 @@ def _collect_bodies(
         shape_tool.GetComponents_s(label, sub_labels, False)
         if sub_labels.Size() > 0:
             for k in range(1, sub_labels.Size() + 1):
-                _collect_bodies(sub_labels.Value(k), shape_tool, bodies, counter, new_path, brep_name_map)
+                _collect_bodies(sub_labels.Value(k), shape_tool, bodies, counter, new_path, brep_name_map, occ_shape.Location())
             return
 
         # No XCAF sub-labels — extract solids directly
@@ -163,6 +172,8 @@ def _collect_solid(label, occ_shape, name: str, shape_tool, bodies, counter, par
 
 def _brep_name_for(occ_solid, brep_name_map: dict) -> str | None:
     """Look up the MANIFOLD_SOLID_BREP name for a solid via its bounding box."""
+    if not brep_name_map:
+        return None
     key = _bbox_key(occ_solid)
     return brep_name_map.get(key) if key else None
 
@@ -210,10 +221,16 @@ def _enumerate_faces(cq_shape: cq.Shape) -> list[dict]:
         if is_planar:
             plane = adaptor.Plane()
             d = plane.Axis().Direction()
+            if face.wrapped.Orientation() == TopAbs_REVERSED:
+                d.Reverse()
             normal = [d.X(), d.Y(), d.Z()]
 
-        centroid = _face_centroid(face.wrapped)
-        area = face.Area()
+        # Both values come from the same surface integral.
+        props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face.wrapped, props)
+        center = props.CentreOfMass()
+        centroid = [center.X(), center.Y(), center.Z()]
+        area = props.Mass()
         faces.append({
             "index": idx,
             "is_planar": is_planar,
@@ -240,10 +257,3 @@ def _body_bbox_mm(cq_shape: cq.Shape) -> list[float] | None:
     xmin, ymin, zmin, xmax, ymax, zmax = box.Get()
     dims = sorted([xmax - xmin, ymax - ymin, zmax - zmin], reverse=True)
     return [round(d, 6) for d in dims]
-
-
-def _face_centroid(occ_face) -> list[float]:
-    props = GProp_GProps()
-    BRepGProp.SurfaceProperties_s(occ_face, props)
-    c = props.CentreOfMass()
-    return [c.X(), c.Y(), c.Z()]

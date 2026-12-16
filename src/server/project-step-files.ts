@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
-import { FASTAPI } from '@/app/api/v1/step/_utils';
+import { stepFetch } from '@/app/api/v1/step/_utils';
 
 export interface PersistedStepBodyState {
   bodyIndex: number;
@@ -18,7 +18,14 @@ export interface PersistedProjectStepFileRecord {
   storagePath: string;
 }
 
-const stepSessionCache = new Map<string, string>();
+// Reuse across route bundles in the same Next process. IDs refer to immutable
+// project files. Always check ownership and availability on the CAD service.
+const shared = globalThis as typeof globalThis & {
+  kerfSessions?: Map<string, string>;
+  kerfRestores?: Map<string, Promise<string>>;
+};
+const stepSessionCache = shared.kerfSessions ??= new Map();
+const restores = shared.kerfRestores ??= new Map();
 const configuredStorageRoot = process.env.STEP_STORAGE_DIR;
 const STEP_STORAGE_ROOT = configuredStorageRoot
   ? path.isAbsolute(configuredStorageRoot)
@@ -143,18 +150,35 @@ export function clearCachedStepSession(stepFileId: string): void {
 }
 
 export function cacheStepSession(stepFileId: string, sessionId: string): void {
+  stepSessionCache.delete(stepFileId);
   stepSessionCache.set(stepFileId, sessionId);
+  if (stepSessionCache.size > 256) stepSessionCache.delete(stepSessionCache.keys().next().value!);
 }
 
 export async function ensureBackendSessionForStoredStepFile(
   stepFile: PersistedProjectStepFileRecord,
-  forceRefresh = false
+  userId: string,
 ): Promise<string> {
-  if (!forceRefresh) {
-    const cached = stepSessionCache.get(stepFile.id);
-    if (cached) return cached;
+  const key = `${userId}:${stepFile.id}`;
+  const pending = restores.get(key);
+  if (pending) return pending;
+  const restore = restoreSession(stepFile, userId);
+  restores.set(key, restore);
+  try {
+    return await restore;
+  } finally {
+    restores.delete(key);
   }
+}
 
+async function restoreSession(stepFile: PersistedProjectStepFileRecord, userId: string) {
+  const cached = stepSessionCache.get(stepFile.id);
+  if (cached) {
+    const check = await stepFetch(userId, `/session/${cached}`, { method: 'HEAD' });
+    if (check.ok) return cached;
+    if (check.status !== 404) throw new Error('Could not check the STEP session');
+    clearCachedStepSession(stepFile.id);
+  }
   const buffer = await readPersistedProjectStepFile(stepFile.storagePath);
   const formData = new FormData();
   formData.append(
@@ -162,7 +186,7 @@ export async function ensureBackendSessionForStoredStepFile(
     new File([new Uint8Array(buffer)], stepFile.filename, { type: 'application/octet-stream' })
   );
 
-  const upstream = await fetch(`${FASTAPI}/session/upload`, {
+  const upstream = await stepFetch(userId, '/session/upload', {
     method: 'POST',
     body: formData,
   });
@@ -181,6 +205,6 @@ export async function ensureBackendSessionForStoredStepFile(
     throw new Error('STEP upload did not return a session id');
   }
 
-  stepSessionCache.set(stepFile.id, payload.session_id);
+  cacheStepSession(stepFile.id, payload.session_id);
   return payload.session_id;
 }

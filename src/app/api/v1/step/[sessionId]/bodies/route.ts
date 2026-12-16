@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 
-import { FASTAPI, readJsonResponse, stepBackendUnavailable } from '../../_utils';
+import { stepFetch, readJsonResponse, stepBackendUnavailable } from '../../_utils';
 import { getSession, unauthorized } from '@/lib/session';
 
 export async function GET(
@@ -12,7 +12,10 @@ export async function GET(
 
   const { sessionId } = await params;
   try {
-    const upstream = await fetch(`${FASTAPI}/session/${sessionId}/bodies`);
+    const upstream = await stepFetch(session.user.id, `/session/${sessionId}/bodies`);
+    if (upstream.ok) {
+      return new Response(upstream.body, { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' } });
+    }
     return readJsonResponse(upstream, 'Failed to load STEP bodies');
   } catch {
     return stepBackendUnavailable('STEP backend unavailable');

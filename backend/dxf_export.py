@@ -93,16 +93,17 @@ def edges_to_dxf(
 
             # ── Ensure closure ───────────────────────────────────────────
             if len(pts) >= 2:
-                if (
+                closed = (
                     abs(pts[0].x - pts[-1].x) < 1e-6 and
                     abs(pts[0].y - pts[-1].y) < 1e-6
-                ):
+                )
+                if closed:
                     pts[-1] = pts[0]
 
                 msp.add_lwpolyline(
                     pts,
                     format="xy",
-                    close=True,
+                    close=closed,
                     dxfattribs={"layer": layer, "color": color},
                 )
 
@@ -187,7 +188,7 @@ def export_body_face(
     Returns the path to the written DXF file.
     """
     from projection import collapse_closed_line_loops, project_body_orthographic
-    from sheet_export import _orient_face_portrait
+    from sheet_export import _normalize_edges, _orient_face_portrait
 
     edge_data = project_body_orthographic(
         solid_cq_shape,
@@ -199,7 +200,7 @@ def export_body_face(
     # matching the orientation the sheet export and canvas use.
     edges = edge_data.get("edges", [])
     if edges:
-        edges = _orient_face_portrait(edges)
+        edges = _orient_face_portrait(_normalize_edges(edges))
         edges = collapse_closed_line_loops(edges)
         edge_data = {**edge_data, "edges": edges}
 

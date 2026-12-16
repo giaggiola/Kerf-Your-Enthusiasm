@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-import { FASTAPI, stepBackendUnavailable } from '../../_utils';
+import { stepFetch, stepBackendUnavailable } from '../../_utils';
 import { getSession, unauthorized } from '@/lib/session';
 
 export async function POST(request: NextRequest) {
@@ -9,7 +9,7 @@ export async function POST(request: NextRequest) {
 
   const body = await request.json();
   try {
-    const upstream = await fetch(`${FASTAPI}/export/sheet`, {
+    const upstream = await stepFetch(session.user.id, `/export/sheet`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -18,11 +18,11 @@ export async function POST(request: NextRequest) {
       const err = await upstream.json().catch(() => ({ detail: 'Sheet export failed' }));
       return NextResponse.json(err, { status: upstream.status });
     }
-    const blob = await upstream.arrayBuffer();
-    const filename = upstream.headers.get('content-disposition')?.match(/filename="([^"]+)"/)?.[1] ?? 'sheet.dxf';
-    return new NextResponse(blob, {
-      status: 200,
-      headers: { 'Content-Type': 'application/dxf', 'Content-Disposition': `attachment; filename="${filename}"` },
+    return new NextResponse(upstream.body, {
+      headers: {
+        'Content-Type': 'application/dxf',
+        'Content-Disposition': upstream.headers.get('content-disposition') ?? 'attachment; filename="export.dxf"',
+      },
     });
   } catch {
     return stepBackendUnavailable('STEP backend unavailable');

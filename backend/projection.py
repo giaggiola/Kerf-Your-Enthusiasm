@@ -1188,7 +1188,7 @@ def project_body_orthographic(
         signed_depth_groups.setdefault(depth, []).append(cq_f)
 
     reference_depth = 0.0 if reference_mode == "selected" else _choose_reference_depth(signed_depth_groups)
-    reference_faces = signed_depth_groups.get(reference_depth, [selected_face])
+    reference_faces = signed_depth_groups.get(reference_depth, [selected_face]) if reference_mode == "auto" else [selected_face]
     try:
         reference_face = max(reference_faces, key=lambda f: f.Area())
     except Exception:
@@ -1200,6 +1200,11 @@ def project_body_orthographic(
     x_axis = reference_plane.XAxis().Direction()
     y_axis = reference_plane.YAxis().Direction()
     normal = reference_plane.Axis().Direction()
+    # A reversed face uses the same underlying plane as its opposite.
+    # Look at the selected side from outside, preserving a right-handed frame.
+    if reference_mode == "selected" and reference_face.wrapped.Orientation() == TopAbs_REVERSED:
+        normal.Reverse()
+        x_axis.Reverse()
 
     def to_uv(pnt: gp_Pnt) -> list[float]:
         dx = pnt.X() - origin.X()

@@ -13,3 +13,10 @@ export async function readJsonResponse(
 export function stepBackendUnavailable(message: string): NextResponse {
   return NextResponse.json({ detail: message }, { status: 502 });
 }
+
+// Only the server can supply the owner. Never forward an incoming owner header.
+export function stepFetch(userId: string, path: string, init?: RequestInit) {
+  const headers = new Headers(init?.headers);
+  headers.set('X-Kerf-User', userId);
+  return fetch(FASTAPI + path, { ...init, headers, cache: 'no-store' });
+}

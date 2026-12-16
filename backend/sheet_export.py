@@ -185,69 +185,42 @@ def _normalize_edges(edges: List[Dict]) -> List[Dict]:
     return _shift_edges(edges, -min_u, -min_v)
 
 
-def _prepare_placement_edges(
-    body: dict,
-    face_index: int,
-    x_mm: float,
-    y_mm: float,
-    rot: bool,
-) -> List[Dict]:
-    """
-    Run the shared projection/orientation/placement pipeline for sheet outputs.
+def _project_placements(placements: list[dict], bodies_by_session: dict[str, list[dict]]):
+    """Resolve every placement or fail the whole sheet. Project each distinct face once."""
+    bodies = {(sid, b["index"]): b for sid, items in bodies_by_session.items() for b in items}
+    profiles = {}
+    for placement in placements:
+        sid = placement.get("session_id", "")
+        index = placement["body_index"]
+        face = placement["face_index"]
+        key = (sid, index, face)
+        name = placement.get("body_name", f"Body_{index}")
+        body = bodies.get((sid, index))
+        if body is None:
+            raise ValueError(f"Missing STEP body for {name}. Reopen the project and check the source file.")
+        if key not in profiles:
+            try:
+                projection = project_body_orthographic(body["shape"], face, reference_mode="selected")
+                edges = _normalize_edges(projection["edges"])
+                edges = collapse_closed_line_loops(_normalize_edges(_orient_face_portrait(edges)))
+            except Exception as exc:
+                raise ValueError(f"Could not project face {face} of {name}. Check the selected face.") from exc
+            if not edges:
+                raise ValueError(f"No geometry for {name}, face {face}.")
+            _, _, width, height = _edge_bbox(edges)
+            profiles[key] = edges, width, height
 
-    Both DXF export and browser preview consume this exact geometry so they
-    cannot drift into subtly different normalization or rotation behavior.
-    """
-    try:
-        edge_data = project_body_orthographic(
-            body["shape"],
-            face_index,
-            reference_mode="selected",
-        )
-    except Exception:
-        return []
-
-    normalized = _normalize_edges(edge_data.get("edges", []))
-    if not normalized:
-        return []
-
-    normalized = _normalize_edges(_orient_face_portrait(normalized))
-    normalized = collapse_closed_line_loops(normalized)
-
-    if rot:
-        _, _, face_w_mm, _ = _edge_bbox(normalized)
-        y_mm += face_w_mm
-
-    return [_translate_edge(edge, x_mm, y_mm, rot) for edge in normalized]
-
-
-# ---------------------------------------------------------------------------
-# Face resolution helper
-# ---------------------------------------------------------------------------
-
-def _top_face_index(cq_shape) -> int:
-    """
-    Return the index of the largest planar face on the shape.
-
-    For a rectangular board this is always the wide face (l × w), which is the
-    correct CNC cutting surface.  Stored face indices from the frontend are
-    unreliable — the user may have accidentally clicked an end face in the 3D
-    viewer, storing a 127×19 mm face instead of the 1752×127 mm top face.
-    """
-    from OCP.BRepAdaptor import BRepAdaptor_Surface
-    from OCP.GeomAbs import GeomAbs_Plane
-
-    best_idx = 0
-    best_area = -1.0
-    for idx, face in enumerate(cq_shape.Faces()):
-        adaptor = BRepAdaptor_Surface(face.wrapped)
-        if adaptor.GetType() != GeomAbs_Plane:
-            continue
-        area = face.Area()
-        if area > best_area:
-            best_area = area
-            best_idx = idx
-    return best_idx
+        edges, width, height = profiles[key]
+        rot = bool(placement.get("rot", False))
+        placed_w, placed_h = (height, width) if rot else (width, height)
+        # Old cut lists can describe a different face from the linked geometry.
+        for field, actual in (("w_mm", placed_w), ("h_mm", placed_h)):
+            expected = placement.get(field)
+            if expected is not None and not math.isclose(expected, actual, abs_tol=0.01):
+                raise ValueError(f"Dimensions of {name} differ from the selected face. Reimport this part.")
+        x = float(placement["x_mm"])
+        y = float(placement["y_mm"]) + (width if rot else 0)
+        yield name, [_translate_edge(edge, x, y, rot) for edge in edges]
 
 
 # ---------------------------------------------------------------------------
@@ -372,25 +345,7 @@ def build_sheet_dxf(
 
     _ensure_layer(doc, labels_layer)
 
-    for placement in placements:
-        body_index = placement["body_index"]
-        face_index = placement["face_index"]
-        body_name = placement.get("body_name", f"Body_{body_index}")
-        x_mm = float(placement["x_mm"])
-        y_mm = float(placement["y_mm"])
-        rot = bool(placement.get("rot", False))
-
-        # Find body from the correct session
-        sid = placement.get("session_id", "")
-        session_bodies_list = bodies_by_session.get(sid, [])
-        body = next((b for b in session_bodies_list if b["index"] == body_index), None)
-        if body is None:
-            continue
-
-        placed = _prepare_placement_edges(body, face_index, x_mm, y_mm, rot)
-        if not placed:
-            continue
-
+    for body_name, placed in _project_placements(placements, bodies_by_session):
         # Write edges
         for e in placed:
             _write_edge(msp, e, doc, layer_style=layer_style)
@@ -467,22 +422,7 @@ def build_sheet_preview(
         "layer": map_layer_name("SHEET_BOUNDARY", layer_style=layer_style),
     })
 
-    for placement in placements:
-        body_index = placement["body_index"]
-        face_index = placement["face_index"]
-        x_mm = float(placement["x_mm"])
-        y_mm = float(placement["y_mm"])
-        rot = bool(placement.get("rot", False))
-
-        sid = placement.get("session_id", "")
-        session_bodies_list = bodies_by_session.get(sid, [])
-        body = next((b for b in session_bodies_list if b["index"] == body_index), None)
-        if body is None:
-            continue
-
-        placed = _prepare_placement_edges(body, face_index, x_mm, y_mm, rot)
-        if not placed:
-            continue
+    for _, placed in _project_placements(placements, bodies_by_session):
         all_edges.extend(
             [{**edge, "layer": map_layer_name(edge.get("layer"), layer_style=layer_style)} for edge in placed]
         )

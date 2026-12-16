@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 
-import { FASTAPI, readJsonResponse, stepBackendUnavailable } from '../_utils';
+import { stepFetch, readJsonResponse, stepBackendUnavailable } from '../_utils';
 import { getSession, unauthorized } from '@/lib/session';
 
 export async function DELETE(
@@ -12,7 +12,7 @@ export async function DELETE(
 
   const { sessionId } = await params;
   try {
-    const upstream = await fetch(`${FASTAPI}/session/${sessionId}`, { method: 'DELETE' });
+    const upstream = await stepFetch(session.user.id, `/session/${sessionId}`, { method: 'DELETE' });
     return readJsonResponse(upstream, 'Failed to delete STEP session');
   } catch {
     return stepBackendUnavailable('STEP backend unavailable');

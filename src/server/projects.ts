@@ -21,6 +21,7 @@ type ProjectStepFileRecord = {
 };
 
 type ProjectDetailRecord = {
+  userId: string;
   id: string;
   name: string;
   description: string | null;
@@ -81,7 +82,7 @@ export async function serializeProjectDetail(project: ProjectDetailRecord) {
       .map(async (stepFile) => {
         let sessionId: string | null = null;
         try {
-          sessionId = await ensureBackendSessionForStoredStepFile(stepFile);
+          sessionId = await ensureBackendSessionForStoredStepFile(stepFile, project.userId);
         } catch {
           sessionId = null;
         }

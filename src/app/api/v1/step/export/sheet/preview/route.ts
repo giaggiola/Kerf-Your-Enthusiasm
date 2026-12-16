@@ -1,6 +1,6 @@
 import { NextRequest } from 'next/server';
 
-import { FASTAPI, readJsonResponse, stepBackendUnavailable } from '../../../_utils';
+import { stepFetch, readJsonResponse, stepBackendUnavailable } from '../../../_utils';
 import { getSession, unauthorized } from '@/lib/session';
 
 export async function POST(request: NextRequest) {
@@ -9,7 +9,7 @@ export async function POST(request: NextRequest) {
 
   const body = await request.json();
   try {
-    const upstream = await fetch(`${FASTAPI}/export/sheet/preview`, {
+    const upstream = await stepFetch(session.user.id, `/export/sheet/preview`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),

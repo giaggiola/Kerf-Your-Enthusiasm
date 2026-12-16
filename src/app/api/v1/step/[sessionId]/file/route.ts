@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 
-import { FASTAPI, readJsonResponse, stepBackendUnavailable } from '../../_utils';
+import { stepFetch, readJsonResponse, stepBackendUnavailable } from '../../_utils';
 import { getSession, unauthorized } from '@/lib/session';
 
 export async function GET(
@@ -13,7 +13,7 @@ export async function GET(
   const { sessionId } = await params;
 
   try {
-    const upstream = await fetch(`${FASTAPI}/session/${sessionId}/file`);
+    const upstream = await stepFetch(session.user.id, `/session/${sessionId}/file`);
     if (!upstream.ok) {
       return readJsonResponse(upstream, 'Failed to download STEP file');
     }
