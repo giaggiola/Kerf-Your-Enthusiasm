@@ -524,6 +524,147 @@ console.log('\nTest 22: Sheet edge padding keeps the outer border clear');
   assertEq(tooWideResult.sheets.length, 0, 'no sheet generated when only cut exceeds the usable inset');
 }
 
+const planners = [
+  ['Guillotine', optimizeCuts],
+  ['Shelf', optimizeCutsShelf],
+  ['MaxRects', optimizeCutsMaxRects],
+  ['Search', (s: Stock[], c: Cut[], k: number) => optimizeCutsOptimal(s, c, k, 40)],
+  ['Best', optimizeCutsBest],
+] as const;
+
+function keys(result: OptimizationResult): string[] {
+  return [...result.sheets.flatMap(s => s.cuts), ...result.unplaced]
+    .map(c => 'instanceKey' in c ? String(c.instanceKey) : 'missing').sort();
+}
+
+const squareStock: Stock = { ...STOCK_PLYWOOD, w: 10, l: 10, qty: 1 };
+const square = makeSquareCuts(1, 10)[0];
+
+function pin(cut: Cut, x: number, y: number, sheetIndex = 0): PinnedPlacement {
+  return {
+    key: expandCutsWithKeys([cut])[0].instanceKey,
+    cut, x, y, pw: cut.w, ph: cut.l, rot: false, sheetIndex,
+  };
+}
+
+console.log('\nTest 23: Every requested instance is accounted for exactly once');
+{
+  const cuts = [
+    { ...square, id: 1, dbId: 'oak-side', mat: 'oak', qty: 2 },
+    { ...square, id: 2, dbId: 'ply-side', w: 9 },
+    { ...square, id: 3, dbId: 'oversized', l: 11 },
+  ];
+  const stocks = [squareStock, { ...squareStock, id: 2, mat: 'oak' }];
+  for (const [name, plan] of planners) {
+    const result = plan(stocks, cuts, 0.125);
+    assertEq(result.unplaced.length, 2, name + ' rejects one oversize and one unavailable sheet');
+    assertEq(keys(result).join(), 'oak-side-0,oak-side-1,oversized-0,ply-side-0',
+      name + ' conserves keys despite identical part labels');
+  }
+  const repeated = optimizeCutsBest([squareStock], [square, square, square], 0);
+  assertEq(new Set(keys(repeated)).size, 3, 'repeated local ids still have unique output keys');
+}
+
+console.log('\nTest 24: Constrained parts have first claim on matching material');
+{
+  const mdf = { ...squareStock, id: 2, mat: 'mdf' };
+  const any = { ...square, mat: '', t: 0 };
+  const ply = { ...square, id: 2, w: 9 };
+  const result = optimizeCutsBest([squareStock, mdf], [any, ply], 0.125);
+  assertEq(result.unplaced.length, 0, 'the unrestricted part does not exhaust the only plywood sheet');
+  assertEq(result.sheets.find(s => s.mat === 'mdf')?.cuts[0]?.id, 1, 'unrestricted part uses MDF');
+  const exact = optimizeCutsBest([{ ...squareStock, id: 3, w: 20, l: 20 }, squareStock], [square], 0.125);
+  assertEq(calculateStats(exact).total, 100, 'select the exact fit instead of buying a larger sheet');
+  const blank = { ...STOCK_PLYWOOD, mat: '', t: 0, qty: 1 };
+  const mixed = optimizeCutsBest([blank], [square, { ...square, id: 2, t: 0.5 }], 0);
+  assertEq(mixed.unplaced.length, 1, 'one unspecified sheet cannot represent two thicknesses');
+}
+
+console.log('\nTest 25: Shelf rows admit both orientations and charge the gap once');
+{
+  const rotated = optimizeCutsShelf([{ ...squareStock, w: 20 }], [{ ...square, l: 20 }], 0.125);
+  assertEq(rotated.sheets[0]?.cuts[0]?.rot, true, 'wide stock allows horizontal rotation');
+  const exact = optimizeCutsShelf([{ ...squareStock, w: 20.125, l: 20.125 }], [{ ...square, qty: 4 }], 0.125);
+  assertEq(exact.unplaced.length, 0, 'all four exact shelf positions are available');
+  assertEq(exact.sheets[0]?.cuts[3]?.y, 10.125, 'second shelf shares a single baseline');
+  const near = optimizeCuts([squareStock], [{ ...square, l: 9.99 }], 0.125);
+  assertEq(near.unplaced.length, 0, 'an outer edge does not require another full kerf');
+}
+
+console.log('\nTest 26: Re-optimization respects the inventory, assignments and current dimensions');
+{
+  const qty = { ...square, qty: 2 };
+  const constrained = optimizeCutsBest([squareStock], [qty], 0, 0, [pin(qty, 0, 0)]);
+  assertEq(constrained.sheets.length, 1, 'the last physical sheet is consumed by the pin');
+  assertEq(constrained.unplaced.length, 1, 'leftover free part stays visible');
+  const assignment = { key: '1-0', cut: square, sheetIndex: 0 };
+  const assignedOnly = optimizeCutsBest([squareStock], [qty], 0, 0, [], [assignment]);
+  assertEq(assignedOnly.sheets[0]?.cuts[0]?.instanceKey, '1-0', 'unpin keeps the sheet assignment');
+  assertEq(keys(assignedOnly).join(), '1-0,1-1', 'unpin never loses the assigned part');
+  const assignedFull = optimizeCutsBest([squareStock], [qty], 0, 0, [pin(qty, 0, 0)], [
+    { ...assignment, key: '1-1' },
+  ]);
+  assertEq(assignedFull.unplaced.length, 1, 'assignment rejected by a full pinned sheet remains visible');
+  const stale = optimizeCutsBest([squareStock], [{ ...square, w: 11 }], 0, 0, [
+    pin(square, 0, 0), { ...pin(square, 0, 0), key: 'deleted-0' },
+  ]);
+  assertEq(stale.sheets.length, 0, 'deleted and stale pin data cannot mint new pieces');
+  assertEq(stale.unplaced[0]?.w, 11, 'current dimensions override stale saved dimensions');
+}
+
+console.log('\nTest 27: Kerf and padding apply on every side of a pin');
+{
+  const panel = { ...square, qty: 2 };
+  const rightPin = pin(panel, 10, 0);
+  const tooTight = optimizeCutsBest([{ ...squareStock, w: 20 }], [panel], 0.125, 0, [rightPin]);
+  assertEq(tooTight.unplaced.length, 1, 'no free piece can touch the left edge of a pin');
+  const below = optimizeCutsBest([{ ...squareStock, l: 20 }], [panel], 0.125, 0, [pin(panel, 0, 10)]);
+  assertEq(below.unplaced.length, 1, 'no free piece can touch the top edge of a pin');
+  const stock = { ...squareStock, w: 22.625, l: 11.5 };
+  const padded = optimizeCutsBest([stock], [panel], 0.125, 0.5, [pin(panel, 11.875, 0.75)], [], 0.25);
+  assertEq(padded.unplaced.length, 0, 'exact fit including both borders and clearance');
+  assertEq(calculateStats(padded).used, 200, 'physical dimensions exclude padding on fully constrained jobs');
+  assertEq(padded.sheets[0]?.cuts[1]?.x, 0.75, 'free part respects combined edge and part padding');
+  assert(noOverlaps(padded.sheets[0].cuts, 1.125), 'kerf plus twice the part padding separates parts');
+  const conflict = optimizeCutsBest([stock], [panel], 0.125, 0.5, [
+    pin(panel, 0.75, 0.75), { ...pin(panel, 11, 0.75), key: '1-1' },
+  ]);
+  assertEq(conflict.unplaced.length, 1, 'a conflicting second pin is reported as unplaced');
+}
+
+console.log('\nTest 28: Prior sheet identity survives a nonzero pin index');
+{
+  const any = { ...square, mat: '', qty: 2 };
+  const mdf = { ...squareStock, id: 2, name: 'MDF', mat: 'mdf' };
+  const previous = [squareStock, mdf].map(s => ({ ...s, cuts: [], rects: [] }));
+  const result = optimizeCutsBest([squareStock, mdf], [any], 0, 0, [pin(any, 0, 0, 1)], [], 0, previous);
+  assertEq(result.sheets[1]?.mat, 'mdf', 'the previous sheet determines the stock');
+  assertEq(result.sheets[1]?.cuts[0].instanceKey, '1-0', 'the earlier free sheet fills the index gap');
+}
+
+console.log('\nTest 29: Large jobs are bounded by real inventory');
+{
+  const beyond50 = optimizeCutsBest([{ ...squareStock, qty: 55 }], [{ ...square, qty: 56 }], 0.125);
+  assertEq(beyond50.sheets.length, 55, 'all 55 sheets can be used');
+  assertEq(beyond50.unplaced.length, 1, 'only the piece over inventory is unplaced');
+  const pieces = Array.from({ length: 1200 }, (_, id) => ({ ...square, id, stepBodyIndex: id }));
+  const large = optimizeCutsBest([{ ...STOCK_PLYWOOD, qty: 40 }], pieces, 0.125);
+  assertEq(large.sheets.length, 34, '1200 identical squares fit in 34 sheets');
+  assertEq(new Set(large.sheets.flatMap(s => s.cuts.map(c => c.stepBodyIndex))).size, 1200,
+    'template reuse preserves all 1200 distinct CAD references');
+}
+
+console.log('\nTest 30: Layout quality on a mixed-size cabinet job');
+{
+  const sizes = [[11,40],[16,16],[12,29],[12,9],[12,19],[20,45],[20,37],[24,18],[24,10],[23,43],
+    [20,14],[16,6],[13,43],[28,45],[6,38],[21,47],[18,39],[7,14],[10,11],[11,34],[16,42],[19,13],
+    [20,5],[18,30],[26,42]];
+  const pieces = sizes.map(([w,l], id) => ({ ...square, id, label: String(id), w, l }));
+  const result = optimizeCutsBest([{ ...STOCK_PLYWOOD, qty: 3 }], pieces, 0.125);
+  assertEq(result.unplaced.length, 0, 'all 25 parts fit on three sheets');
+  validateResult(result, 0.125, 'three-sheet mix');
+}
+
 // ─── Summary ──────────────────────────────────────────────────────────────
 
 console.log('\n─────────────────────────────────────────');
