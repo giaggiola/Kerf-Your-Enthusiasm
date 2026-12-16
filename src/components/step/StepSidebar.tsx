@@ -1,14 +1,8 @@
 'use client';
 
-import { useState } from 'react';
-import { StepBodyRow, StepBody } from './StepBodyRow';
-
-export interface BodyState {
-  body: StepBody;
-  name: string;
-  included: boolean;
-  confirmed: boolean; // user explicitly selected a face for this body
-}
+import { useMemo, useState } from 'react';
+import { StepBodyRow } from './StepBodyRow';
+import type { BodyState } from '@/features/cad-import/domain/step';
 
 interface Props {
   bodyStates: BodyState[];
@@ -62,8 +56,9 @@ function FolderRow({
 }) {
   return (
     <>
-      <div
-        className="flex cursor-pointer select-none items-center gap-1.5 py-2 text-[var(--muted)] hover:bg-black/[0.025]"
+      <button
+        type="button" aria-expanded={expanded}
+        className="flex w-full cursor-pointer select-none items-center gap-1.5 py-2 text-[var(--muted)] hover:bg-black/[0.025]"
         style={{ paddingLeft: `${12 + depth * 14}px` }}
         onClick={onToggleExpand}
       >
@@ -75,7 +70,7 @@ function FolderRow({
           <path d="M2 6a2 2 0 012-2h5l2 2h5a2 2 0 012 2v6a2 2 0 01-2 2H4a2 2 0 01-2-2V6z" />
         </svg>
         <span className="truncate text-xs font-medium">{node.name}</span>
-      </div>
+      </button>
       {expanded && (
         <TreeLevel
           nodes={node.children} depth={depth + 1} bodyStates={bodyStates}
@@ -114,7 +109,7 @@ function TreeLevel({
           return (
             <div key={`body-${node.stateIdx}`} style={{ paddingLeft: `${depth * 14}px` }}>
               <StepBodyRow
-                included={bs.included} name={bs.name} confirmed={bs.confirmed}
+                available={!!bs.face} included={bs.included} name={bs.name} confirmed={bs.confirmed}
                 selected={node.stateIdx === selectedIndex}
                 onSelect={() => onSelect(node.stateIdx)}
                 onToggle={() => onToggle(node.stateIdx)}
@@ -142,10 +137,10 @@ export function StepSidebar({ bodyStates, selectedIndex, onSelect, onToggle, onR
   const includedCount = bodyStates.filter((b) => b.included).length;
   const confirmedCount = bodyStates.filter((b) => b.included && b.confirmed).length;
   const progress = includedCount > 0 ? Math.round((confirmedCount / includedCount) * 100) : 0;
-  const tree = buildTree(bodyStates);
+  const tree = useMemo(() => buildTree(bodyStates), [bodyStates]);
 
   return (
-    <div className="flex h-full flex-col overflow-hidden">
+    <div className="flex h-full flex-col overflow-hidden text-xs">
       <div className="shrink-0 space-y-3 border-b border-[var(--line)] px-4 py-4">
         <div className="flex items-start justify-between gap-2">
           <div>
@@ -153,8 +148,9 @@ export function StepSidebar({ bodyStates, selectedIndex, onSelect, onToggle, onR
             <p className="mt-0.5 text-[11px] text-[var(--muted)]">{includedCount} of {bodyStates.length} included</p>
           </div>
           <button
-            onClick={onConfirmAll}
-            className="text-[11px] font-medium text-[var(--accent-dark)] hover:underline"
+            onClick={onConfirmAll} disabled={includedCount === confirmedCount}
+            title="Confirm selected or recommended faces for included parts"
+            className="text-[11px] font-medium text-[var(--accent-dark)] hover:underline disabled:opacity-40"
           >
             Confirm all
           </button>

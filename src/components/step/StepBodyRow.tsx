@@ -2,25 +2,8 @@
 
 import { useState, useRef, useEffect } from 'react';
 
-export interface StepBody {
-  index: number;
-  name: string;
-  folder_path: string[];
-  face_count: number;
-  faces: StepFace[];
-  bbox_mm: [number, number, number] | null;
-}
-
-export interface StepFace {
-  index: number;
-  is_planar: boolean;
-  normal: [number, number, number] | null;
-  centroid: [number, number, number] | null;
-  area: number;
-  is_top_face?: boolean;
-}
-
 interface Props {
+  available: boolean;
   included: boolean;
   name: string;
   selected: boolean;
@@ -30,7 +13,7 @@ interface Props {
   onRename: (name: string) => void;
 }
 
-export function StepBodyRow({ included, name, selected, confirmed, onSelect, onToggle, onRename }: Props) {
+export function StepBodyRow({ available, included, name, selected, confirmed, onSelect, onToggle, onRename }: Props) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(name);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -55,12 +38,13 @@ export function StepBodyRow({ included, name, selected, confirmed, onSelect, onT
             ? 'text-[var(--foreground)] hover:bg-black/[0.03]'
             : 'text-[var(--muted)] opacity-45 hover:bg-black/[0.03]'
       }`}
-      onClick={onSelect}
     >
       {/* Include checkbox */}
       <input
         type="checkbox"
-        checked={included}
+        aria-label={`Include ${name}`}
+        title={available ? 'Include this part' : 'No planar faces'}
+        disabled={!available} checked={included}
         onChange={(e) => { e.stopPropagation(); onToggle(); }}
         onClick={(e) => e.stopPropagation()}
         className="h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
@@ -70,7 +54,7 @@ export function StepBodyRow({ included, name, selected, confirmed, onSelect, onT
       {editing ? (
         <input
           ref={inputRef}
-          value={draft}
+          aria-label="Part name" value={draft}
           onChange={(e) => setDraft(e.target.value)}
           onBlur={commit}
           onKeyDown={(e) => {
@@ -81,12 +65,15 @@ export function StepBodyRow({ included, name, selected, confirmed, onSelect, onT
           className="min-w-0 flex-1 rounded border border-[var(--line)] bg-white px-1.5 py-0.5 text-xs text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
         />
       ) : (
-        <span className="min-w-0 flex-1 truncate text-xs font-medium">{name}</span>
+        <button
+          onClick={onSelect} title={name} aria-pressed={selected}
+          className="min-w-0 flex-1 truncate text-left text-xs font-medium"
+        >{name}</button>
       )}
 
       {/* Rename pencil */}
       <button
-        title="Rename"
+        title="Rename" aria-label={`Rename ${name}`}
         onClick={(e) => { e.stopPropagation(); setEditing(true); setDraft(name); }}
         className="shrink-0 p-0.5 text-[#b6bcb5] hover:text-[var(--ink)]"
       >
@@ -98,10 +85,10 @@ export function StepBodyRow({ included, name, selected, confirmed, onSelect, onT
 
       {/* Confirmed indicator */}
       <span
-        title={confirmed ? 'Face confirmed' : 'No face selected yet'}
+        title={!available ? 'No planar faces' : confirmed ? 'Face confirmed' : 'No face selected yet'}
         className="shrink-0"
       >
-        {confirmed ? (
+        {!available ? <span aria-label="No planar faces">–</span> : confirmed ? (
           <svg className="h-3.5 w-3.5 text-[var(--success)]" fill="currentColor" viewBox="0 0 20 20">
             <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm3.707-9.293a1 1 0 00-1.414-1.414L9 10.586 7.707 9.293a1 1 0 00-1.414 1.414l2 2a1 1 0 001.414 0l4-4z" clipRule="evenodd" />
           </svg>

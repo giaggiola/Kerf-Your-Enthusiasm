@@ -3,6 +3,7 @@
 import {
   type ReactNode,
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -190,9 +191,11 @@ export function DxfPreviewCanvas({
   const dragging = useRef(false);
   const lastPosition = useRef({ x: 0, y: 0 });
 
-  const handleWheel = useCallback((event: React.WheelEvent) => {
+  const viewport = useRef<HTMLDivElement>(null);
+  const handleWheel = useCallback((event: WheelEvent) => {
+    if (!viewport.current) return;
     event.preventDefault();
-    const rect = event.currentTarget.getBoundingClientRect();
+    const rect = viewport.current.getBoundingClientRect();
     const mouseX = event.clientX - rect.left;
     const mouseY = event.clientY - rect.top;
     const factor = event.deltaY < 0 ? 1.18 : 1 / 1.18;
@@ -206,6 +209,14 @@ export function DxfPreviewCanvas({
       };
     });
   }, []);
+
+  // React delegates wheel events through a passive listener. Use the viewport
+  // directly so zooming does not scroll the workspace at the same time.
+  useEffect(() => {
+    const element = viewport.current;
+    element?.addEventListener('wheel', handleWheel, { passive: false });
+    return () => element?.removeEventListener('wheel', handleWheel);
+  }, [handleWheel]);
 
   const handlePointerDown = useCallback((event: React.PointerEvent) => {
     dragging.current = true;
@@ -235,11 +246,12 @@ export function DxfPreviewCanvas({
   return (
     <div
       className={`w-full h-full relative overflow-hidden cursor-grab active:cursor-grabbing select-none ${className}`}
-      onWheel={handleWheel}
+      ref={viewport}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}
       onPointerUp={stopDragging}
       onPointerLeave={stopDragging}
+      onPointerCancel={stopDragging}
     >
       <div
         style={{
