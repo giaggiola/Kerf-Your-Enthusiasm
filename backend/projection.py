@@ -301,7 +301,10 @@ def _edge_projection_key(edge: dict) -> tuple:
         end = _round_uv(edge["end"])
         sweep = round((edge["end_angle"] - edge["start_angle"]) % 360.0, 4)
         ends = (start, end) if start <= end else (end, start)
-        return ("arc", center, radius, ends, sweep)
+        # Complementary semicircles have identical endpoints and sweep.
+        # The canonical CCW start distinguishes which half of the circle to cut.
+        angle = round(edge["start_angle"] % 360.0, 4) % 360.0
+        return ("arc", center, radius, ends, sweep, angle)
 
     pts = [_round_uv(pt) for pt in edge["points"]]
     rev = list(reversed(pts))
@@ -428,16 +431,11 @@ def _connected_components(edges: List[dict]) -> List[List[dict]]:
 def _reverse_projected_edge(edge: dict) -> dict:
     reversed_edge = dict(edge)
 
-    if edge["type"] == "line":
+    if edge["type"] in ("line", "arc"):
+        # Reverse traversal only. Arc angles describe a geometric CCW sweep
+        # in both DXF and SVG. Swapping them turns a notch into a protrusion.
         reversed_edge["start"] = edge["end"]
         reversed_edge["end"] = edge["start"]
-        return reversed_edge
-
-    if edge["type"] == "arc":
-        reversed_edge["start"] = edge["end"]
-        reversed_edge["end"] = edge["start"]
-        reversed_edge["start_angle"] = edge["end_angle"]
-        reversed_edge["end_angle"] = edge["start_angle"]
         return reversed_edge
 
     reversed_edge["points"] = list(reversed(edge.get("points", [])))
@@ -725,7 +723,8 @@ def _edge_midpoint_and_tangent(edge: dict) -> tuple[list[float], list[float]] | 
 
     if edge["type"] == "arc":
         if edge.get("is_full_circle"):
-            return None
+            cx, cy = edge["center"]
+            return ([cx + edge["radius"], cy], [0.0, 1.0])
         sweep = (edge["end_angle"] - edge["start_angle"]) % 360.0
         if math.isclose(sweep, 0.0, abs_tol=1e-6):
             sweep = 360.0
@@ -1239,10 +1238,14 @@ def project_body_orthographic(
         depth_groups.setdefault(depth, []).append(cq_f)
         parallel_face_regions.append((cq_f, signed_depth))
 
+        outer_wire = BRepTools.OuterWire_s(cq_f.wrapped)
         for wire in cq_f.Wires():
+            is_outer = wire.wrapped.IsSame(outer_wire)
             for edge in wire.Edges():
                 projected = _convert_edge(edge.wrapped, to_uv, normal, debug)
-                if projected and not (projected["type"] == "arc" and projected.get("is_full_circle")):
+                # A disk or ring has a complete circle as its outer profile.
+                # Skip internal full circles here to avoid testing every drill hole.
+                if projected and (is_outer or not projected.get("is_full_circle")):
                     candidate = dict(projected)
                     if projected["type"] == "polyline":
                         boundary_sample = _exact_curve_boundary_sample(edge.wrapped, to_uv)
@@ -1289,6 +1292,7 @@ def project_body_orthographic(
         for cq_f in faces_at_depth:
             outer_wire = BRepTools.OuterWire_s(cq_f.wrapped)
             for wire in cq_f.Wires():
+                is_outer = wire.wrapped.IsSame(outer_wire)
                 layer = "HOLES" if depth == 0.0 else f"DEPTH_{abs(depth):.3f}mm"
                 component_id += 1
 
@@ -1312,6 +1316,7 @@ def project_body_orthographic(
                             "layer": layer,
                             "_depth": depth,
                             "_component_id": component_id,
+                            "_outer_wire": is_outer,
                             "_profile_key": _edge_projection_key(e),
                         })
 
@@ -1335,7 +1340,10 @@ def project_body_orthographic(
             edge["layer"] == "HOLES"
             and math.isclose(edge["_depth"], 0.0, abs_tol=0.01)
             and (
-                edge["_profile_key"] in depth_keys
+                # A chamfer can leave the face perimeter inside the silhouette.
+                # Keep such edges for pocket detection above, never as through cuts.
+                edge["_outer_wire"]
+                or edge["_profile_key"] in depth_keys
                 or edge["_profile_key"] in profile_keys
                 or _line_is_covered_by_segments(edge, profile_line_segments)
             )

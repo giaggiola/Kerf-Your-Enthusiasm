@@ -563,3 +563,65 @@ class TestDxfExport:
         assert "PROFILE" in layers
         assert "HOLES" in layers
         assert not any(layer.startswith("DEPTH_") for layer in layers)
+
+
+class TestCutFaceBoundaries:
+    @staticmethod
+    def project_sides(shape):
+        from projection import project_body_orthographic
+
+        indices = [
+            index for index, face in enumerate(shape.Faces())
+            if face.geomType() == "PLANE" and abs(face.normalAt().z) > 0.9999
+        ]
+        assert len(indices) == 2
+        return [
+            project_body_orthographic(shape, index, reference_mode="selected")["edges"]
+            for index in indices
+        ]
+
+    @pytest.mark.parametrize("ring", [False, True])
+    def test_round_blank_keeps_an_outer_profile(self, ring):
+        sketch = cq.Workplane("XY").circle(120)
+        if ring:
+            sketch = sketch.circle(50)
+        for edges in self.project_sides(sketch.extrude(18).val()):
+            assert all(e["is_full_circle"] for e in edges)
+            assert [e["radius"] for e in edges if e["layer"] == "PROFILE"] == [120]
+            assert [e["radius"] for e in edges if e["layer"] == "HOLES"] == ([50] if ring else [])
+
+    def test_complementary_semicircles_are_distinct(self):
+        from sheet_export import _edge_bbox
+
+        shape = (cq.Workplane("XY").moveTo(0, 10)
+                 .threePointArc((10, 0), (0, -10))
+                 .threePointArc((-10, 0), (0, 10))
+                 .close().extrude(18, clean=False).val())
+        for edges in self.project_sides(shape):
+            assert layer_counts(edges) == {"PROFILE": 2}
+            assert _edge_bbox(edges) == pytest.approx((-10, -10, 10, 10))
+
+    @pytest.mark.parametrize("offset_y,sweep", [(0, 180), (50, 90)])
+    def test_concave_notch_keeps_the_cut_inside_the_blank(self, offset_y, sweep, tmp_path):
+        import ezdxf
+        from dxf_export import edges_to_dxf
+        from sheet_export import _edge_bbox
+
+        shape = (cq.Workplane("XY").box(200, 100, 18).faces(">Z").workplane()
+                 .center(100, offset_y).hole(50).val())
+        for edges in self.project_sides(shape):
+            x, y, end_x, end_y = _edge_bbox(edges)
+            assert (end_x - x, end_y - y) == pytest.approx((200, 100))
+            path = tmp_path / "notch.dxf"
+            edges_to_dxf({"edges": edges}, str(path), "notch")
+            arc, = ezdxf.readfile(path).modelspace().query("ARC")
+            assert arc.dxf.layer == "PROFILE"
+            assert (arc.dxf.end_angle - arc.dxf.start_angle) % 360 == pytest.approx(sweep)
+
+    def test_chamfer_does_not_turn_the_top_surface_into_a_through_hole(self):
+        shape = (cq.Workplane("XY").box(200, 100, 18).edges(">Z").chamfer(5)
+                 .faces(">Z").workplane().hole(10).val())
+        for edges in self.project_sides(shape):
+            assert layer_counts(edges) == {"PROFILE": 4, "HOLES": 1}
+            hole, = [e for e in edges if e["layer"] == "HOLES"]
+            assert hole["is_full_circle"] and hole["radius"] == pytest.approx(5)
