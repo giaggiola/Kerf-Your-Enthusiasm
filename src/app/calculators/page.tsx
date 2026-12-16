@@ -1,9 +1,11 @@
 'use client';
 
 import { useState } from 'react';
+import { UnitToggle } from '@/components/ui/UnitToggle';
+import { MM_PER_INCH } from '@/lib/unit-utils';
 import { Result } from '@/components/ui/Card';
 import {
-  toFraction,
+  toFraction, solveTriangle, type AngleMode,
   calculateFraction,
   calculateShelfSpacing,
   calculateTaperPerSide,
@@ -11,9 +13,9 @@ import {
   calculateBoardFeet,
   estimateWoodMovement,
 } from '@/lib/fraction-utils';
-import { FRACTION_REFERENCE, PHI } from '@/lib/constants';
+import { FRACTION_REFERENCE } from '@/lib/constants';
 import {
-  FractionState,
+  FractionState, UnitSystem,
   BoardFeetState,
   AngleState,
   ShelfState,
@@ -21,13 +23,14 @@ import {
 } from '@/types';
 
 const inputCls =
-  'bg-slate-50 border border-slate-200 rounded px-3 py-2 text-sm text-slate-800 focus:border-slate-400 outline-none transition-colors';
+  'app-input w-full min-w-0 text-base sm:text-sm';
+const PHI = (1 + Math.sqrt(5)) / 2;
 
 const calculators = [
   { id: 'board-feet', name: 'Board Feet', desc: 'Calculate lumber volume and cost' },
   { id: 'fraction', name: 'Fraction Math', desc: 'Add, subtract, multiply, divide fractions' },
   { id: 'golden', name: 'Golden Ratio', desc: 'Find proportional dimensions using φ' },
-  { id: 'angle', name: 'Angle & Slope', desc: 'Right triangle calculator — any two values' },
+  { id: 'angle', name: 'Angle & Slope', desc: 'Use rise and run or an angle and one side' },
   { id: 'shelf', name: 'Shelf Spacing', desc: 'Even shelf placement in a cabinet' },
   { id: 'taper', name: 'Taper Jig', desc: 'Calculate taper cuts for legs' },
   { id: 'reference', name: 'Fraction Reference', desc: 'Quick decimal-to-fraction lookup' },
@@ -36,7 +39,29 @@ const calculators = [
 
 type CalculatorId = (typeof calculators)[number]['id'];
 
+function Field({ label, value, scale = 1, onChange }: {
+  label: string; value: number; scale?: number; onChange: (n: number) => void;
+}) {
+  return (
+    <label className="block min-w-0 text-xs text-slate-600">
+      {label}
+      <input type="number" step="any" className={inputCls + ' mt-1'}
+        value={Number.isFinite(value) ? Number((value * scale).toPrecision(14)) : ''}
+        onChange={e => onChange(e.currentTarget.valueAsNumber / scale)} />
+    </label>
+  );
+}
+
+function Warning({ children }: { children: string }) {
+  return <p role="status" className="text-sm text-amber-900">{children}</p>;
+}
+
 export default function CalculatorsPage() {
+  const [units, setUnits] = useState<UnitSystem>('in');
+  const scale = units === 'mm' ? MM_PER_INCH : 1;
+  const length = (n: number) => `${Number((n * scale).toFixed(3))} ${units}`;
+  const dimension = (label: string, value: number, onChange: (n: number) => void) =>
+    <Field label={`${label} (${units})`} value={value} scale={scale} onChange={onChange} />;
   const [active, setActive] = useState<CalculatorId>('board-feet');
   const [bf, setBf] = useState<BoardFeetState>({ t: 1, w: 6, l: 8, p: 8 });
   const [frac, setFrac] = useState<FractionState>({
@@ -50,7 +75,7 @@ export default function CalculatorsPage() {
   });
   const [gold, setGold] = useState(100);
   const [angle, setAngle] = useState<AngleState>({ rise: 6, run: 12 });
-  const [angleMode, setAngleMode] = useState<'rise-run' | 'angle-rise' | 'angle-run' | 'angle-hyp'>('rise-run');
+  const [angleMode, setAngleMode] = useState<AngleMode>('rise-run');
   const [angleDegInput, setAngleDegInput] = useState(26.57);
   const [hypInput, setHypInput] = useState(13.42);
   const [shelf, setShelf] = useState<ShelfState>({ h: 72, n: 5, t: 0.75 });
@@ -65,16 +90,21 @@ export default function CalculatorsPage() {
   const taperAng = calculateTaperAngle(taper.top, taper.bot, taper.len);
   const woodMovement = estimateWoodMovement(mvWidth, mvMoisture);
 
+  const triangle = solveTriangle(angleMode, angle.rise, angle.run, angleDegInput, hypInput);
   const activeCalc = calculators.find((c) => c.id === active)!;
 
   return (
     <div className="pt-6 flex flex-col lg:flex-row gap-6">
       {/* Sidebar Navigation */}
-      <nav className="lg:w-64 flex-shrink-0">
+      <select className={inputCls + ' lg:hidden'} aria-label="Calculator" value={active}
+        onChange={e => setActive(e.target.value as CalculatorId)}>
+        {calculators.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+      </select>
+      <nav className="hidden lg:block lg:w-64 flex-shrink-0" aria-label="Calculators">
         <div className="bg-white rounded-md p-2 shadow-sm border border-slate-200 space-y-1">
           {calculators.map((calc) => (
             <button
-              key={calc.id}
+              key={calc.id} aria-pressed={active === calc.id}
               onClick={() => setActive(calc.id)}
               className={`w-full text-left px-3 py-2.5 rounded transition-colors ${
                 active === calc.id
@@ -83,393 +113,155 @@ export default function CalculatorsPage() {
               }`}
             >
               <div className="font-medium text-sm">{calc.name}</div>
-              <div className="text-xs text-slate-400 mt-0.5">{calc.desc}</div>
+              <div className="text-xs text-slate-500 mt-0.5">{calc.desc}</div>
             </button>
           ))}
         </div>
       </nav>
 
       {/* Main Calculator Area */}
-      <div className="flex-1 max-w-xl">
-        <div className="mb-4">
-          <h2 className="text-xl font-medium text-slate-800">{activeCalc.name}</h2>
-          <p className="text-slate-500 text-sm">{activeCalc.desc}</p>
+      <div className="flex-1 min-w-0 max-w-xl">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <h1 className="text-xl font-medium">{activeCalc.name}</h1>
+          {active !== 'fraction' && active !== 'reference' &&
+            <UnitToggle value={units} onChange={setUnits} />}
         </div>
-
-        <div className="bg-white rounded-md p-6 shadow-sm border border-slate-200">
+        <div className="app-card p-4 sm:p-6 space-y-4">
+          <p className="text-sm text-slate-600">{activeCalc.desc}</p>
           {active === 'board-feet' && (
-            <div className="space-y-4">
+            <>
               <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1">Thickness (in)</label>
-                  <input
-                    type="number"
-                    step="0.25"
-                    value={bf.t}
-                    onChange={(e) => setBf({ ...bf, t: parseFloat(e.target.value) || 0 })}
-                    className={inputCls + ' w-full'}
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1">Width (in)</label>
-                  <input
-                    type="number"
-                    step="0.25"
-                    value={bf.w}
-                    onChange={(e) => setBf({ ...bf, w: parseFloat(e.target.value) || 0 })}
-                    className={inputCls + ' w-full'}
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1">Length (ft)</label>
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={bf.l}
-                    onChange={(e) => setBf({ ...bf, l: parseFloat(e.target.value) || 0 })}
-                    className={inputCls + ' w-full'}
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1">Price ($/BF)</label>
-                  <input
-                    type="number"
-                    step="0.5"
-                    value={bf.p}
-                    onChange={(e) => setBf({ ...bf, p: parseFloat(e.target.value) || 0 })}
-                    className={inputCls + ' w-full'}
-                  />
-                </div>
+                {dimension('Thickness', bf.t, t => setBf({ ...bf, t }))}
+                {dimension('Width', bf.w, w => setBf({ ...bf, w }))}
+                <Field label={units === 'mm' ? 'Length (mm)' : 'Length (ft)'} value={bf.l}
+                  scale={units === 'mm' ? 12 * scale : 1} onChange={l => setBf({ ...bf, l })} />
+                <Field label="Price ($/BF)" value={bf.p} onChange={p => setBf({ ...bf, p })} />
               </div>
-              <div className="border-t border-slate-200 pt-4 space-y-2">
-                <Result label="Board Feet" value={`${bfVal.toFixed(2)} BF`} />
-                <Result label="Total Cost" value={`$${(bfVal * bf.p).toFixed(2)}`} />
-              </div>
-            </div>
+              {bf.t > 0 && bf.w > 0 && bf.l > 0 && bf.p >= 0 && Number.isFinite(bfVal * bf.p) ? (
+                <>
+                  <Result label="Board feet" value={`${bfVal.toFixed(2)} BF`} />
+                  <Result label="Total cost" value={`$${(bfVal * bf.p).toFixed(2)}`} />
+                </>
+              ) : <Warning>Enter positive dimensions and a price of zero or more.</Warning>}
+            </>
           )}
 
           {active === 'fraction' && (
-            <div className="space-y-4">
-              <div className="flex items-center justify-center gap-2 flex-wrap">
-                <input
-                  type="number"
-                  value={frac.w1}
-                  onChange={(e) => setFrac({ ...frac, w1: parseInt(e.target.value) || 0 })}
-                  className={`${inputCls} w-12 text-center`}
-                  title="Whole number"
-                />
-                <div className="flex flex-col">
-                  <input
-                    type="number"
-                    value={frac.n1}
-                    onChange={(e) => setFrac({ ...frac, n1: parseInt(e.target.value) || 0 })}
-                    className={`${inputCls} w-12 text-center text-xs rounded-b-none`}
-                    title="Numerator"
-                  />
-                  <input
-                    type="number"
-                    value={frac.d1}
-                    onChange={(e) => setFrac({ ...frac, d1: parseInt(e.target.value) || 1 })}
-                    className={`${inputCls} w-12 text-center text-xs rounded-t-none border-t-0`}
-                    title="Denominator"
-                  />
+            <>
+              {([1, 2] as const).map(i => (
+                <div key={i}>
+                  {i === 2 && (
+                    <select aria-label="Operation" className={inputCls + ' mb-4'} value={frac.op}
+                      onChange={e => setFrac({ ...frac, op: e.target.value as FractionState['op'] })}>
+                      <option value="+">+ Add</option>
+                      <option value="-">− Subtract</option>
+                      <option value="×">× Multiply</option>
+                      <option value="÷">÷ Divide</option>
+                    </select>
+                  )}
+                  <fieldset className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    <legend className="sr-only">Number {i}</legend>
+                    <Field label="Whole" value={frac[`w${i}`]} onChange={v => setFrac({ ...frac, [`w${i}`]: v })} />
+                    <Field label="Numerator" value={frac[`n${i}`]} onChange={v => setFrac({ ...frac, [`n${i}`]: v })} />
+                    <Field label="Denominator" value={frac[`d${i}`]} onChange={v => setFrac({ ...frac, [`d${i}`]: v })} />
+                  </fieldset>
                 </div>
-                <select
-                  value={frac.op}
-                  onChange={(e) => setFrac({ ...frac, op: e.target.value as FractionState['op'] })}
-                  className={`${inputCls} w-14 text-slate-700 font-medium text-center`}
-                >
-                  <option>+</option>
-                  <option>-</option>
-                  <option>×</option>
-                  <option>÷</option>
-                </select>
-                <input
-                  type="number"
-                  value={frac.w2}
-                  onChange={(e) => setFrac({ ...frac, w2: parseInt(e.target.value) || 0 })}
-                  className={`${inputCls} w-12 text-center`}
-                  title="Whole number"
-                />
-                <div className="flex flex-col">
-                  <input
-                    type="number"
-                    value={frac.n2}
-                    onChange={(e) => setFrac({ ...frac, n2: parseInt(e.target.value) || 0 })}
-                    className={`${inputCls} w-12 text-center text-xs rounded-b-none`}
-                    title="Numerator"
-                  />
-                  <input
-                    type="number"
-                    value={frac.d2}
-                    onChange={(e) => setFrac({ ...frac, d2: parseInt(e.target.value) || 1 })}
-                    className={`${inputCls} w-12 text-center text-xs rounded-t-none border-t-0`}
-                    title="Denominator"
-                  />
-                </div>
-              </div>
-              <div className="border-t border-slate-200 pt-4 text-center">
-                <div className="text-2xl font-medium text-slate-700">{toFraction(fracVal)}&quot;</div>
-                <div className="text-sm text-slate-400 mt-1">= {fracVal.toFixed(4)}&quot;</div>
-              </div>
-            </div>
+              ))}
+              {Number.isFinite(fracVal) ? (
+                <>
+                  <Result label="Nearest 1/32" value={toFraction(fracVal)} />
+                  <Result label="Decimal" value={Number(fracVal.toFixed(6))} />
+                </>
+              ) : frac.op === '÷' && frac.w2 === 0 && frac.n2 === 0
+                ? <Warning>Cannot divide by zero.</Warning>
+                : <Warning>Use integers with positive denominators. Put the minus sign on the whole number for mixed fractions.</Warning>}
+            </>
           )}
 
           {active === 'golden' && (
-            <div className="space-y-4">
-              <div>
-                <label className="block text-xs text-slate-500 mb-1">Known dimension (in)</label>
-                <input
-                  type="number"
-                  step="0.5"
-                  value={gold}
-                  onChange={(e) => setGold(parseFloat(e.target.value) || 0)}
-                  className={`${inputCls} w-full`}
-                />
-              </div>
-              <div className="border-t border-slate-200 pt-4 space-y-2">
-                <Result label="Larger (× φ)" value={`${(gold * PHI).toFixed(2)}"`} />
-                <Result label="Smaller (÷ φ)" value={`${(gold / PHI).toFixed(2)}"`} />
-              </div>
-              <p className="text-xs text-slate-400">φ (phi) ≈ 1.618 — the golden ratio for pleasing proportions</p>
-            </div>
+            <>
+              {dimension('Known dimension', gold, setGold)}
+              {gold > 0 && Number.isFinite(gold * PHI * scale) ? (
+                <>
+                  <Result label="Larger (× φ)" value={length(gold * PHI)} />
+                  <Result label="Smaller (÷ φ)" value={length(gold / PHI)} />
+                </>
+              ) : <Warning>Enter a positive dimension.</Warning>}
+            </>
           )}
 
-          {active === 'angle' && (() => {
-            // Calculate derived values based on mode
-            const toRad = (deg: number) => (deg * Math.PI) / 180;
-            const toDeg = (rad: number) => (rad * 180) / Math.PI;
-
-            let calcAngle = 0, calcRise = 0, calcRun = 0, calcHyp = 0;
-
-            if (angleMode === 'rise-run') {
-              calcRise = angle.rise;
-              calcRun = angle.run;
-              calcAngle = toDeg(Math.atan2(angle.rise, angle.run));
-              calcHyp = Math.sqrt(angle.rise ** 2 + angle.run ** 2);
-            } else if (angleMode === 'angle-rise') {
-              calcAngle = angleDegInput;
-              calcRise = angle.rise;
-              calcRun = angle.rise / Math.tan(toRad(angleDegInput));
-              calcHyp = angle.rise / Math.sin(toRad(angleDegInput));
-            } else if (angleMode === 'angle-run') {
-              calcAngle = angleDegInput;
-              calcRun = angle.run;
-              calcRise = angle.run * Math.tan(toRad(angleDegInput));
-              calcHyp = angle.run / Math.cos(toRad(angleDegInput));
-            } else if (angleMode === 'angle-hyp') {
-              calcAngle = angleDegInput;
-              calcHyp = hypInput;
-              calcRise = hypInput * Math.sin(toRad(angleDegInput));
-              calcRun = hypInput * Math.cos(toRad(angleDegInput));
-            }
-
-            return (
-              <div className="space-y-4">
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1">I know...</label>
-                  <select
-                    value={angleMode}
-                    onChange={(e) => setAngleMode(e.target.value as typeof angleMode)}
-                    className={inputCls + ' w-full'}
-                  >
-                    <option value="rise-run">Rise & Run</option>
-                    <option value="angle-rise">Angle & Rise</option>
-                    <option value="angle-run">Angle & Run</option>
-                    <option value="angle-hyp">Angle & Hypotenuse</option>
-                  </select>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  {(angleMode === 'angle-rise' || angleMode === 'angle-run' || angleMode === 'angle-hyp') && (
-                    <div>
-                      <label className="block text-xs text-slate-500 mb-1">Angle (°)</label>
-                      <input
-                        type="number"
-                        step="0.1"
-                        value={angleDegInput}
-                        onChange={(e) => setAngleDegInput(parseFloat(e.target.value) || 0)}
-                        className={inputCls + ' w-full'}
-                      />
-                    </div>
-                  )}
-                  {(angleMode === 'rise-run' || angleMode === 'angle-rise') && (
-                    <div>
-                      <label className="block text-xs text-slate-500 mb-1">Rise</label>
-                      <input
-                        type="number"
-                        step="0.125"
-                        value={angle.rise}
-                        onChange={(e) => setAngle({ ...angle, rise: parseFloat(e.target.value) || 0 })}
-                        className={inputCls + ' w-full'}
-                      />
-                    </div>
-                  )}
-                  {(angleMode === 'rise-run' || angleMode === 'angle-run') && (
-                    <div>
-                      <label className="block text-xs text-slate-500 mb-1">Run</label>
-                      <input
-                        type="number"
-                        step="0.125"
-                        value={angle.run}
-                        onChange={(e) => setAngle({ ...angle, run: parseFloat(e.target.value) || 0 })}
-                        className={inputCls + ' w-full'}
-                      />
-                    </div>
-                  )}
-                  {angleMode === 'angle-hyp' && (
-                    <div>
-                      <label className="block text-xs text-slate-500 mb-1">Hypotenuse</label>
-                      <input
-                        type="number"
-                        step="0.125"
-                        value={hypInput}
-                        onChange={(e) => setHypInput(parseFloat(e.target.value) || 0)}
-                        className={inputCls + ' w-full'}
-                      />
-                    </div>
-                  )}
-                </div>
-
-                <div className="border-t border-slate-200 pt-4 space-y-2">
-                  {angleMode === 'rise-run' && (
-                    <Result label="Angle" value={`${calcAngle.toFixed(2)}°`} />
-                  )}
-                  {angleMode !== 'rise-run' && angleMode !== 'angle-rise' && (
-                    <Result label="Rise" value={`${calcRise.toFixed(3)}"`} />
-                  )}
-                  {angleMode !== 'rise-run' && angleMode !== 'angle-run' && (
-                    <Result label="Run" value={`${calcRun.toFixed(3)}"`} />
-                  )}
-                  {angleMode !== 'angle-hyp' && (
-                    <Result label="Hypotenuse" value={`${calcHyp.toFixed(3)}"`} />
-                  )}
-                </div>
+          {active === 'angle' && (
+            <>
+              <select aria-label="Known measurements" className={inputCls} value={angleMode}
+                onChange={e => setAngleMode(e.target.value as AngleMode)}>
+                <option value="rise-run">Rise and run</option>
+                <option value="angle-rise">Angle and rise</option>
+                <option value="angle-run">Angle and run</option>
+                <option value="angle-hyp">Angle and hypotenuse</option>
+              </select>
+              <div className="grid grid-cols-2 gap-3">
+                {angleMode !== 'rise-run' && <Field label="Angle (°)" value={angleDegInput} onChange={setAngleDegInput} />}
+                {(angleMode === 'rise-run' || angleMode === 'angle-rise') &&
+                  dimension('Rise', angle.rise, rise => setAngle({ ...angle, rise }))}
+                {(angleMode === 'rise-run' || angleMode === 'angle-run') &&
+                  dimension('Run', angle.run, run => setAngle({ ...angle, run }))}
+                {angleMode === 'angle-hyp' && dimension('Hypotenuse', hypInput, setHypInput)}
               </div>
-            );
-          })()}
+              {triangle ? (
+                <>
+                  {angleMode === 'rise-run' && <Result label="Angle" value={`${triangle.angle.toFixed(2)}°`} />}
+                  {angleMode !== 'rise-run' && angleMode !== 'angle-rise' && <Result label="Rise" value={length(triangle.rise)} />}
+                  {angleMode !== 'rise-run' && angleMode !== 'angle-run' && <Result label="Run" value={length(triangle.run)} />}
+                  {angleMode !== 'angle-hyp' && <Result label="Hypotenuse" value={length(triangle.hyp)} />}
+                </>
+              ) : <Warning>Enter positive sides and an angle strictly between 0° and 90°.</Warning>}
+            </>
+          )}
 
           {active === 'shelf' && (
-            <div className="space-y-4">
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1">Total Height</label>
-                  <input
-                    type="number"
-                    value={shelf.h}
-                    onChange={(e) => setShelf({ ...shelf, h: parseFloat(e.target.value) || 0 })}
-                    className={inputCls + ' w-full'}
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1"># of Shelves</label>
-                  <input
-                    type="number"
-                    value={shelf.n}
-                    onChange={(e) => setShelf({ ...shelf, n: parseInt(e.target.value) || 1 })}
-                    className={inputCls + ' w-full'}
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1">Thickness</label>
-                  <input
-                    type="number"
-                    step="0.125"
-                    value={shelf.t}
-                    onChange={(e) => setShelf({ ...shelf, t: parseFloat(e.target.value) || 0 })}
-                    className={inputCls + ' w-full'}
-                  />
-                </div>
-              </div>
-              <div className="border-t border-slate-200 pt-4">
-                <Result label="Space between shelves" value={`${shelfSpace.toFixed(2)}"`} />
-              </div>
-            </div>
+            <>
+              {dimension('Inside height', shelf.h, h => setShelf({ ...shelf, h }))}
+              <Field label="Number of shelves" value={shelf.n} onChange={n => setShelf({ ...shelf, n })} />
+              {dimension('Shelf thickness', shelf.t, t => setShelf({ ...shelf, t }))}
+              {Number.isFinite(shelfSpace)
+                ? <Result label={`Each of ${shelf.n + 1} openings`} value={length(shelfSpace)} />
+                : <Warning>Use a positive whole shelf count and leave room for openings after subtracting shelf thickness.</Warning>}
+            </>
           )}
 
           {active === 'taper' && (
-            <div className="space-y-4">
-              <div className="grid grid-cols-3 gap-3">
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1">Top Width</label>
-                  <input
-                    type="number"
-                    step="0.125"
-                    value={taper.top}
-                    onChange={(e) => setTaper({ ...taper, top: parseFloat(e.target.value) || 0 })}
-                    className={inputCls + ' w-full'}
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1">Bottom Width</label>
-                  <input
-                    type="number"
-                    step="0.125"
-                    value={taper.bot}
-                    onChange={(e) => setTaper({ ...taper, bot: parseFloat(e.target.value) || 0 })}
-                    className={inputCls + ' w-full'}
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1">Length</label>
-                  <input
-                    type="number"
-                    value={taper.len}
-                    onChange={(e) => setTaper({ ...taper, len: parseFloat(e.target.value) || 0 })}
-                    className={inputCls + ' w-full'}
-                  />
-                </div>
-              </div>
-              <div className="border-t border-slate-200 pt-4 space-y-2">
-                <Result label="Taper per side" value={`${taperSide.toFixed(3)}"`} />
-                <Result label="Taper angle" value={`${taperAng.toFixed(2)}°`} />
-              </div>
-            </div>
+            <>
+              {dimension('Top width', taper.top, top => setTaper({ ...taper, top }))}
+              {dimension('Bottom width', taper.bot, bot => setTaper({ ...taper, bot }))}
+              {dimension('Length', taper.len, len => setTaper({ ...taper, len }))}
+              {taper.top > 0 && taper.bot > 0 && taper.len > 0 ? (
+                <>
+                  <Result label="Taper per side" value={length(Math.abs(taperSide))} />
+                  <Result label="Taper angle" value={`${Math.abs(taperAng).toFixed(2)}°`} />
+                </>
+              ) : <Warning>Enter positive widths and length.</Warning>}
+            </>
           )}
 
           {active === 'reference' && (
-            <div className="grid grid-cols-4 gap-2 text-sm">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-sm">
               {FRACTION_REFERENCE.map(([f, d]) => (
-                <div
-                  key={f}
-                  className="flex justify-between bg-slate-50 rounded px-2 py-1.5 border border-slate-100"
-                >
-                  <span className="text-slate-700 font-medium">{f}</span>
-                  <span className="text-slate-400">{d}</span>
+                <div key={f} className="flex flex-wrap justify-between gap-1 bg-slate-50 p-2">
+                  <span>{f}</span><span className="text-slate-600">{d}</span>
                 </div>
               ))}
             </div>
           )}
 
           {active === 'movement' && (
-            <div className="space-y-4">
-              <p className="text-sm text-slate-500">
-                Flat-sawn wood moves approximately 0.25% for every 1% change in moisture content.
-              </p>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1">Board Width (in)</label>
-                  <input
-                    type="number"
-                    value={mvWidth}
-                    onChange={(e) => setMvWidth(parseFloat(e.target.value) || 0)}
-                    className={inputCls + ' w-full'}
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs text-slate-500 mb-1">Moisture Change (%)</label>
-                  <input
-                    type="number"
-                    value={mvMoisture}
-                    onChange={(e) => setMvMoisture(parseFloat(e.target.value) || 0)}
-                    className={inputCls + ' w-full'}
-                  />
-                </div>
-              </div>
-              <div className="border-t border-slate-200 pt-4">
-                <Result label="Estimated movement" value={`±${woodMovement.toFixed(3)}"`} />
-              </div>
-            </div>
+            <>
+              <p className="text-sm text-slate-600">Flat-sawn estimate using 0.25% movement per percentage point of moisture change. Actual movement varies by species and grain.</p>
+              {dimension('Board width', mvWidth, setMvWidth)}
+              <Field label="Moisture change (percentage points)" value={mvMoisture} onChange={setMvMoisture} />
+              {mvWidth > 0 && Number.isFinite(woodMovement)
+                ? <Result label="Estimated change" value={length(woodMovement)} />
+                : <Warning>Enter a positive width and a moisture change.</Warning>}
+            </>
           )}
         </div>
       </div>
