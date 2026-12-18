@@ -665,6 +665,35 @@ console.log('\nTest 30: Layout quality on a mixed-size cabinet job');
   validateResult(result, 0.125, 'three-sheet mix');
 }
 
+console.log('\nTest 31: Switching the packing order between sheets reduces the stock requirement');
+{
+  const stock = { ...STOCK_PLYWOOD, w: 24, l: 40 };
+  const pieces = (sizes: number[][]) => sizes.map(([w, l, qty], id) =>
+    ({ ...square, w, l, qty, id, label: String(id), dbId: 'row-' + id }));
+  const panels = pieces([[15, 11, 4], [4, 21, 4], [11, 11, 2], [14, 21, 3], [10, 18, 4], [11, 8, 3], [11, 5, 3]]);
+  const compact = optimizeCutsBest([stock], panels, 0.125);
+  assertEq(compact.sheets.length, 4, '23 panels use four full sheets instead of five');
+  assertEq(compact.unplaced.length, 0, 'all panels fit');
+  assertEq(keys(compact).join(), expandCutsWithKeys(panels).map(c => c.instanceKey).sort().join(),
+    'mixing the rules on different sheets preserves the requested identities');
+  validateResult(compact, 0.125, 'compact layout');
+
+  const offcut = { ...stock, id: 2, name: 'Offcut', l: 24, qty: 1 };
+  const rails = pieces([[15, 18, 3], [5, 18, 2], [11, 17, 2], [5, 13, 2], [13, 15, 2], [9, 10, 3], [7, 15, 3], [10, 10, 4]]);
+  const mixed = optimizeCutsBest([stock, offcut], rails, 0.125);
+  assertEq(mixed.unplaced.length, 0, 'all rails fit');
+  assertEq(mixed.sheets.length, 4, 'still uses four sheets');
+  assertEq(calculateStats(mixed).total, 3456, 'one 24 × 24 offcut replaces a 24 × 40 sheet');
+  validateResult(mixed, 0.125, 'mixed stock');
+
+  const limited = pieces([[10, 21, 4], [11, 5, 4], [5, 7, 3], [10, 15, 3], [11, 13, 4]]);
+  const short = optimizeCutsBest([{ ...stock, qty: 2 }], limited, 0.125);
+  assertEq(short.sheets.length, 2, 'never exceeds available inventory');
+  assertEq(short.unplaced.length, 7, 'recovers one more placement on a stock-limited job');
+  assertEq(keys(short).join(), expandCutsWithKeys(limited).map(c => c.instanceKey).sort().join(),
+    'preserves every unplaced instance as well');
+}
+
 // ─── Summary ──────────────────────────────────────────────────────────────
 
 console.log('\n─────────────────────────────────────────');

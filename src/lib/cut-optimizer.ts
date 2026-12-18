@@ -3,7 +3,7 @@ import { MaxRectsBin, PACKING_LOGIC, Rectangle } from 'maxrects-packer';
 import { expandCutsWithKeys, makeInstanceKey } from '@/lib/instance-key';
 
 type Part = Cut & { instanceKey: string };
-type Strategy = 'guillotine' | 'shelf' | 'max-edge' | 'max-area' | 'long-edge' | 'short-edge' | 'max-local';
+type Strategy = 'guillotine' | 'shelf' | 'max-edge' | 'max-area' | 'long-edge' | 'short-edge' | 'max-local' | 'dense';
 
 interface Supply {
   stock: Stock;
@@ -18,6 +18,7 @@ interface Job {
 }
 
 const EPS = 1e-8;
+const GUILLOTINE_LOOKAHEAD = 5;
 // Quadratic free-list merging/pruning can dominate a single densely fragmented
 // sheet. Discarding small optional regions never creates overlaps.
 const MAX_FREE_RECTS = 96;
@@ -354,7 +355,7 @@ function guillotine(s: Supply, parts: Part[], gap: number, rotateFirst: boolean)
     const part = parts[i];
     // The scoring functions only inspect five pieces. Avoid copying the entire
     // remaining job on every candidate, especially late in a multi-sheet plan.
-    const next = parts.slice(i + 1, i + 6);
+    const next = parts.slice(i + 1, i + 1 + GUILLOTINE_LOOKAHEAD);
     const best = findBestPlacement(part, sheet.rects, gap, next, sheet.cuts);
     if (!best) continue;
     const r = sheet.rects[best.rectIndex];
@@ -460,10 +461,14 @@ function subtractPin(free: Rectangle[], pin: Rectangle): Rectangle[] {
   return out.filter((r, i) => !out.some((q, j) => i !== j && q.contain(r) && (j < i || !r.contain(q))));
 }
 
+function usedArea(sheet: Sheet) {
+  return sheet.cuts.reduce((sum, c) => sum + area(c), 0);
+}
+
 function betterSheet(a: Sheet, b: Sheet): boolean {
   const count = a.cuts.length - b.cuts.length;
   if (count) return count > 0;
-  const used = a.cuts.reduce((sum, c) => sum + area(c), 0) - b.cuts.reduce((sum, c) => sum + area(c), 0);
+  const used = usedArea(a) - usedArea(b);
   if (Math.abs(used) > EPS) return used > 0;
   return area(a) < area(b);
 }
@@ -489,7 +494,29 @@ function compatibleParts(s: Supply, parts: Part[], pins: PlacedCut[] = []): Part
   });
 }
 
+// Mix orders and fit criteria within the same plan. A sheet that accepts many
+// small parts can leave the most awkward large parts for the last few sheets.
+// Here we maximize occupied area first, then use the regular count tiebreaker.
+function denser(a: Sheet, b: Sheet) {
+  const diff = usedArea(a) - usedArea(b);
+  return Math.abs(diff) > EPS ? diff > 0 : betterSheet(a, b);
+}
+
+function packDense(s: Supply, eligible: Part[], gap: number): Sheet {
+  let best = makeSheet(s.stock, []);
+  for (const order of [byArea, byLongEdge, byShortEdge]) {
+    eligible.sort(order);
+    for (const logic of [PACKING_LOGIC.MAX_EDGE, PACKING_LOGIC.MAX_AREA]) {
+      const sheet = packMaxRects(s, eligible, gap, logic);
+      if (sheet.cuts.length === eligible.length) return sheet;
+      if (denser(sheet, best)) best = sheet;
+    }
+  }
+  return best;
+}
+
 function packSheet(s: Supply, eligible: Part[], gap: number, strategy: Strategy): Sheet {
+  if (strategy === 'dense') return packDense(s, eligible, gap);
   if (strategy === 'guillotine') return packGuillotine(s, eligible, gap);
   if (strategy === 'shelf') return packShelf(s, eligible, gap);
   if (strategy === 'max-area') return packMaxRects(s, eligible, gap, PACKING_LOGIC.MAX_AREA);
@@ -502,6 +529,9 @@ function packSheet(s: Supply, eligible: Part[], gap: number, strategy: Strategy)
 function packPlan(job: Job, strategy: Strategy): OptimizationResult {
   const { parts, gap } = job;
   const supply = job.supply.map(s => ({ ...s }));
+  const dense = strategy === 'dense';
+  const prefer = dense ? denser : betterSheet;
+  if (dense) supply.reverse();
   const sheets: Sheet[] = [];
   const unplaced: Part[] = [];
   const order = strategy === 'long-edge' || strategy === 'shelf' ? byLongEdge
@@ -525,7 +555,12 @@ function packPlan(job: Job, strategy: Strategy): OptimizationResult {
   if (supply.length === 1 && remaining.length > 1 && remaining.every(p =>
       p.w === firstPart.w && p.l === firstPart.l && p.mat === firstPart.mat && p.t === firstPart.t)) {
     const s = supply[0];
-    const template = packSheet(s, remaining, gap, strategy);
+    // Test only a single sheet's area bound plus the guillotine scorer's
+    // lookahead. The rest are identical and cannot change that template.
+    const capacity = Math.ceil(((s.rect.w + gap + EPS) * (s.rect.h + gap + EPS)) /
+      ((firstPart.w + gap) * (firstPart.l + gap)));
+    const limit = capacity + GUILLOTINE_LOOKAHEAD;
+    const template = packSheet(s, limit < remaining.length ? remaining.slice(0, limit) : remaining, gap, strategy);
     const n = template.cuts.length;
     if (!n) return { sheets, unplaced: unplaced.concat(remaining) };
     for (let i = 0; i < remaining.length && sheets.length < s.available; i += n) {
@@ -541,12 +576,15 @@ function packPlan(job: Job, strategy: Strategy): OptimizationResult {
     let best: { sheet: Sheet; supply: Supply } | undefined;
     const first = remaining[0];
     for (const s of supply) {
+      // In the dense pass, try large stock first. Skip any smaller sheet
+      // that could not beat the current choice even if completely filled.
+      if (dense && best && s.rect.w * s.rect.h < usedArea(best.sheet) - EPS) continue;
       if (!accepts(s, first)) continue;
       const eligible = compatibleParts(s, remaining);
       const sheet = packSheet(s, eligible, gap, strategy);
-      if (sheet.cuts.length && (!best || betterSheet(sheet, best.sheet))) best = { sheet, supply: s };
-      // Stock is sorted by area. A complete pack on this sheet cannot be beaten.
-      if (sheet.cuts.length === remaining.length) break;
+      if (sheet.cuts.length && (!best || prefer(sheet, best.sheet))) best = { sheet, supply: s };
+      // Other strategies consider smaller stock first.
+      if (!dense && sheet.cuts.length === remaining.length) break;
     }
 
     if (!best) {
@@ -635,16 +673,18 @@ function improveBySearch(job: Job, incumbent: OptimizationResult, timeLimit: num
   return best;
 }
 
+// Extend stock and footprints on the right and bottom by the gap. With
+// one stock size the area ratio can certify an incumbent sheet count.
+function sheetLowerBound(job: Job): number {
+  if (job.supply.length !== 1) return 1;
+  const { rect } = job.supply[0];
+  const needed = job.parts.reduce((sum, p) => sum + (p.w + job.gap) * (p.l + job.gap), 0);
+  return Math.ceil((needed - EPS) / ((rect.w + job.gap) * (rect.h + job.gap)));
+}
+
 function bestOf(job: Job, strategies: Strategy[]): OptimizationResult {
   let best = packPlan(job, strategies[0]);
-  // For one stock type, an area lower bound can certify the sheet count.
-  // Extend both the stock and all footprints on the right and bottom by gap.
-  let lowerBound = 1;
-  if (job.supply.length === 1) {
-    const { rect } = job.supply[0];
-    const needed = job.parts.reduce((sum, p) => sum + (p.w + job.gap) * (p.l + job.gap), 0);
-    lowerBound = Math.ceil((needed - EPS) / ((rect.w + job.gap) * (rect.h + job.gap)));
-  }
+  const lowerBound = sheetLowerBound(job);
   for (const strategy of strategies.slice(1)) {
     if (!best.unplaced.length && best.sheets.length <= lowerBound) break;
     const result = packPlan(job, strategy);
@@ -660,7 +700,17 @@ function packBest(job: Job): OptimizationResult {
   // Alternative sort orders are cheap on normal cabinet lists. Keep large
   // production runs to the base strategies and skip exponential search.
   if (job.parts.length <= 250) strategies.push('long-edge', 'short-edge', 'max-local');
-  return improveBySearch(job, bestOf(job, strategies), 75);
+  const best = improveBySearch(job, bestOf(job, strategies), 75);
+  // Keep the incumbent on ties. Compare complete plans lexicographically so
+  // higher utilization alone cannot justify bigger stock at the same count.
+  // Bound the extra six MaxRects attempts per sheet to normal-sized jobs.
+  if (job.parts.length > 128 || job.supply.length > 8 || best.sheets.length === 0 ||
+      (job.supply.length === 1 && !best.unplaced.length && best.sheets.length <= sheetLowerBound(job))) return best;
+  const candidate = packPlan(job, 'dense');
+  const a = calculateStats(candidate);
+  const b = calculateStats(best);
+  const diff = a.unplaced - b.unplaced || a.sheets - b.sheets || a.total - b.total;
+  return diff < 0 || (diff === 0 && a.used > b.used + EPS) ? candidate : best;
 }
 
 interface Group {
