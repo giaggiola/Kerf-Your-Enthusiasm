@@ -220,7 +220,9 @@ and ordered saw operations are subsequent slices described in
 [the workflow recommendation](docs/cut-list-flow-recommendation.md).
 
 Run `npm test` for optimizer, parts, layout, CAD selection and calculator
-regressions. Run `npm run benchmark:optimizer` for the seeded comparison.
+regressions. Run `npm run benchmark:optimizer -- --extended` for the full 3,208-job
+comparison. The deployment workflow requires every job to match or improve on
+the layout quality of release `602954e`.
 Install `backend/requirements-dev.txt` and run `python -m pytest -q` from
 `backend` for the projection and STEP service tests.
 

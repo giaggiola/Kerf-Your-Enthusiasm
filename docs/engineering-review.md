@@ -38,23 +38,34 @@ The bundled metric bookcase has 10 pieces, 6 mm and 18 mm stock, 3.2 mm kerf and
 
 ## Measuring the optimizer separately
 
-Run `npm ci` and `npm run benchmark:optimizer` from a clone containing commit `f4c41fd`. The [benchmark](../scripts/benchmark-optimizer.ts) loads that solver from Git and uses the same dependencies and input data for both versions. It never reads a saved project. These measurements exclude the browser, rendering and file handling.
+Run `npm ci` and `npm run benchmark:optimizer -- --extended` from a clone with both `602954e` and `f4c41fd` in its Git history. The [benchmark](../scripts/benchmark-optimizer.ts) uses identical input data and dependencies for each version. Its measurements exclude the browser, rendering and file handling.
 
-The seeded sample contains 1,000 jobs of 16–50 pieces, with widths of 5–29 inches and lengths of 5–48 inches. All use ⅛ inch kerf, zero trim and one material and thickness. Standard stock consists of 25 sheets of 48 × 96 inches. Mixed stock adds five 30 × 48 and three 60 × 60 sheets. Compare unplaced count first, sheet count second and stock area third. Both versions placed every requested part.
+Each plan first competes on how many pieces are left unplaced, then on sheet count, then on total stock area. For incomplete jobs that tie on these three measures, the larger placed area wins. The new search keeps the existing result unless a candidate scores better. For jobs with at most 128 pieces and eight stock rows, it can try three part orders and two MaxRects fit rules per sheet. It reuses each initial part order and skips pieces that cannot fit a free rectangle.
 
-| 500 jobs each | Old sheets | New sheets | Improved | Tied | Worse |
+### Comparison with the previous release
+
+The deployment workflow runs `npm run benchmark:optimizer -- --parity --extended` against `602954e`. A single lower-scoring job fails the check. Separate checks verify part identity and quantity, available stock, material, thickness, pins, sheet assignments, rotation, kerf, margins and bounds. Timing is recorded separately.
+
+| Jobs | Improved | Tied | Worse | Sheets before → after | Unplaced before → after |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Standard | 2,073 | 2,047 | 26 | 474 | 0 |
-| Mixed | 2,104 | 2,078 | 123 | 371 | 6 |
-| Total | 4,177 | 4,125 | 149 | 845 | 6 |
+| 500 standard stock | 35 | 465 | 0 | 2,047 → 2,012 | 0 → 0 |
+| 500 mixed stock | 76 | 424 | 0 | 2,078 → 2,053 | 0 → 0 |
+| 200 limited inventory | 16 | 184 | 0 | 795 → 794 | 1,928 → 1,922 |
+| 8 demos and edge cases | 0 | 8 | 0 | 48 → 48 | 1 → 1 |
+| 2,000 metric stock and offcuts | 473 | 1,527 | 0 | 12,266 → 12,094 | 5,033 → 4,729 |
+| **3,208 total** | **600** | **2,608** | **0** | **17,234 → 17,001** | **6,962 → 6,652** |
 
-A second workload packs 1,200 identical 10-inch squares on 48 × 96 inch stock. Both versions consumed 34 sheets. One local Node 22 run measured **510 ms before and 5 ms after** (median of three runs, rounded). Identical pieces benefit especially from reuse. Timings vary with the machine, input and process warm-up.
+The first 1,000 jobs contain 16–50 pieces, 5–29 inches wide and 5–48 inches long. They use ⅛ inch kerf, zero trim and one material and thickness. Standard stock consists of 25 sheets of 48 × 96 inches. Mixed stock adds five 30 × 48 and three 60 × 60 sheets. The limited-inventory jobs vary materials, thicknesses, quantities and clearances. The additional metric jobs use 1,220 × 2,440 mm sheets and up to three sizes of offcut, with kerf up to 3.2 mm and margins up to 22 mm. Some fixtures deliberately provide too little stock.
+
+On the original 1,000 jobs, the new solver used **4,065 sheets** versus 4,125 in `602954e` and 4,177 in `f4c41fd`. Against the original solver, 233 jobs improved, 767 tied and none scored worse. This includes the six mixed-stock jobs where the intermediate release had regressed.
+
+One local Node 22 run spent 5.50 seconds in the previous solver and 4.97 seconds in the new one across all 3,208 jobs. The limited-inventory subset took 238 ms versus 215 ms previously. The 1,200-piece repeated-square fixture took 6.06 ms versus 12.70 ms (median of three trials). Timings vary with workload and machine. The benchmark measures a fixed sample and does not establish universal optimality or speed.
 
 ## Dependencies and rollout
 
 The initial production dependency audit reported 16 findings, including two critical and six high. The tested update moves Next.js to 16.5.2 and Better Auth to 1.7.30. After a clean install, `npm audit --omit=dev` reported four moderate findings in the Drizzle Kit and esbuild tooling chain. Recheck this when updating Drizzle Kit. The development login smoke test covered account creation, reuse and a rejected cross-origin request.
 
-Before deploying, provide the web service with its production `DATABASE_URL`, session secret, allowed accounts and a persistent STEP volume. The startup script applies PostgreSQL migrations. Older SQLite files require separate migration planning. An empty database has no sign-in accounts while registration is closed. Verify the web homepage, database-backed login and backend `/health` separately after deploying.
+Before deploying, provide the web service with its production `DATABASE_URL`, session secret, allowed accounts and a persistent STEP volume. The startup script applies PostgreSQL migrations. Older SQLite files require separate migration planning. On a fresh database, the first verified Google sign-in for an address on the configured allowlist creates its account. The database tests simulate the Google provider while exercising the sign-in and callback routes. Verify the web homepage, database-backed login and backend `/health` separately after deploying.
 
 ## Verification
 
@@ -66,7 +77,7 @@ Before deploying, provide the web service with its production `DATABASE_URL`, se
 
 ## Limits and next work
 
-- Packing uses rectangles with 90° rotation and bounded heuristics. The six lower-scoring mixed cases are useful fixtures for further stock selection work. Grain locks, irregular contour nesting, stock price optimization and an ordered sequence of saw cuts remain open. A layout does not guarantee a guillotine cut sequence.
+- Packing uses rectangles with 90° rotation and bounded heuristics. Grain locks, irregular contour nesting, stock price optimization and an ordered sequence of saw cuts remain open. A layout does not guarantee a guillotine cut sequence.
 - Each layout accepts up to 5,000 pieces after assembly multipliers. Split larger jobs. The limit protects the browser from accidental quantity expansion. Very complex sheets can still take time to render or export.
 - The parts editor uses millimetres internally. Projects keep their storage units. The layout engine works in inches. A versioned JSON value keeps the base plan in inches and overrides in project units. Legacy projects without base placements recompute on first use. Review older layouts after the corrected margin interpretation.
 - The STEP service should be reachable only from the web service. The proxy supplies the authenticated owner. Temporary sessions expire after 24 hours and can be rebuilt from the original files. Keep the STEP volume and PostgreSQL backed up together. Deploy the web and CAD services together.
