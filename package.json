@@ -15,7 +15,7 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "node scripts/migrate.mjs",
     "db:seed:demo": "tsx --tsconfig tsconfig.json scripts/seed-demo.ts",
-    "test:db": "tsx --tsconfig tsconfig.json src/db/postgres.test.ts",
+    "test:db": "tsx --tsconfig tsconfig.json src/db/postgres.test.ts && tsx --tsconfig tsconfig.json src/db/google-sign-in.test.ts",
     "test:parts": "tsx --tsconfig tsconfig.json src/features/cut-lists/domain/parts.test.ts",
     "test:plan": "tsx --tsconfig tsconfig.json src/features/cut-planning/domain/plan.test.ts",
     "test:step": "tsx --tsconfig tsconfig.json src/features/cad-import/domain/step.test.ts",

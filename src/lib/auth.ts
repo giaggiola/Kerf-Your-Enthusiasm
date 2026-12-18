@@ -4,7 +4,7 @@ import { APIError } from 'better-auth/api';
 import { username } from 'better-auth/plugins';
 import { db } from '@/db';
 import * as schema from '@/db/schema';
-import { isEmailAllowed } from '@/lib/allowed-emails';
+import { hasEmailAllowlist, isEmailAllowed } from '@/lib/allowed-emails';
 import { developmentLogin } from '@/lib/development-login';
 import { isDevelopmentLoginEnabled } from '@/lib/development';
 
@@ -27,7 +27,7 @@ export const auth = betterAuth({
     google: {
       clientId: process.env.GOOGLE_CLIENT_ID!,
       clientSecret: process.env.GOOGLE_CLIENT_SECRET!,
-      disableSignUp: true,
+      disableSignUp: !hasEmailAllowlist,
     },
   },
   databaseHooks: {
@@ -37,8 +37,9 @@ export const auth = betterAuth({
         // stranger's Google sign-in never leaves a user row behind. Throwing
         // hands off to onAPIError below, which redirects to /auth-error.
         before: async (user) => {
-          if (!isEmailAllowed(user.email)) {
+          if (user.emailVerified !== true || !isEmailAllowed(user.email)) {
             throw new APIError('FORBIDDEN', {
+              code: 'access_denied',
               message: 'This account is not allowed to sign in.',
             });
           }

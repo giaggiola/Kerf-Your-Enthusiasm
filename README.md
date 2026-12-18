@@ -96,10 +96,10 @@ CI runs them against a disposable PostgreSQL service.
 
 ### Login and local development
 
-The landing page links to username/password login and Google sign-in. Public
-signup is disabled for both methods while the open-source release is developed.
-Existing accounts can sign in; usernames are stored in PostgreSQL and normalized
-to lowercase by Better Auth.
+Use **Sign in with Google** on a fresh production database. The first sign-in
+creates an account only for a verified Google email address on `ALLOWED_EMAILS`.
+Public registration and password signup stay closed. Existing password accounts
+can still sign in with their username.
 
 For local work, set `ENABLE_DEV_LOGIN=true` in `.env.local` and run `npm run dev`.
 The login page then offers **Development login**, which creates or reuses the

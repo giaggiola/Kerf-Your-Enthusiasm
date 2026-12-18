@@ -19,6 +19,10 @@ const ALLOWED_EMAILS = new Set(
     .filter(Boolean)
 );
 
+// Allow first-time Google sign-in only when specific addresses were configured.
+// Local development without a list still supports the development login.
+export const hasEmailAllowlist = ALLOWED_EMAILS.size > 0;
+
 export function isEmailAllowed(email: string | null | undefined): boolean {
   if (!email) return false;
   if (email.toLowerCase() === DEVELOPMENT_EMAIL) return isDevelopmentLoginEnabled();
