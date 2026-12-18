@@ -54,7 +54,7 @@ jobs:
         run: npm test
 
       - name: Check optimizer quality against the release
-        run: npm run benchmark:optimizer -- --parity
+        run: npm run benchmark:optimizer -- --parity --extended
 
       - name: Apply PostgreSQL migrations
         run: npm run db:migrate

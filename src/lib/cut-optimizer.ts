@@ -436,6 +436,12 @@ function packMaxRects(
       bin.freeRects.sort((a, b) => b.area() - a.area());
       bin.freeRects.length = MAX_FREE_RECTS;
     }
+    // On a nearly full sheet most remaining pieces cannot fit. Reject these
+    // before the packer allocates a rectangle and tries to grow a fixed bin.
+    const w = part.w + gap;
+    const h = part.l + gap;
+    if (!bin.freeRects.some(r => (r.width >= w && r.height >= h) ||
+        (r.width >= h && r.height >= w))) continue;
     const r = bin.add(part.w, part.l, undefined);
     if (r) cuts.push(place(part, r.x + s.rect.x, r.y + s.rect.y, r.rot));
   }
@@ -526,28 +532,44 @@ function packSheet(s: Supply, eligible: Part[], gap: number, strategy: Strategy)
   return byArea.cuts.length > edge.cuts.length ? byArea : edge;
 }
 
-function packPlan(job: Job, strategy: Strategy): OptimizationResult {
-  const { parts, gap } = job;
+// All strategies start with the same stock. Rank parts by how few sheets
+// can accept them, and share each initial ordering across the candidate plans.
+function rankParts(job: Job) {
+  const choices = new Map<Part, number>();
+  const possible: Part[] = [];
+  const unplaced: Part[] = [];
+  for (const part of job.parts) {
+    let count = 0;
+    for (const s of job.supply) if (accepts(s, part)) ++count;
+    if (count) {
+      possible.push(part);
+      choices.set(part, count);
+    } else unplaced.push(part);
+  }
+  const sorted = new Map<typeof byArea, Part[]>();
+  return (order: typeof byArea) => {
+    let parts = sorted.get(order);
+    if (!parts) {
+      parts = [...possible].sort(job.supply.length === 1 ? order :
+        (a, b) => choices.get(a)! - choices.get(b)! || order(a, b));
+      sorted.set(order, parts);
+    }
+    return { remaining: [...parts], unplaced: [...unplaced] };
+  };
+}
+
+function packPlan(job: Job, strategy: Strategy, ranked = rankParts(job)): OptimizationResult {
+  const { gap } = job;
   const supply = job.supply.map(s => ({ ...s }));
   const dense = strategy === 'dense';
   const prefer = dense ? denser : betterSheet;
   if (dense) supply.reverse();
   const sheets: Sheet[] = [];
-  const unplaced: Part[] = [];
   const order = strategy === 'long-edge' || strategy === 'shelf' ? byLongEdge
     : strategy === 'short-edge' ? byShortEdge : byArea;
-
-  // Reserve scarce options for parts that have no substitute. For example, a
-  // large "any material" door must not exhaust the only matching MDF sheet.
-  const choices = new Map<Part, number>();
-  for (const part of parts) {
-    choices.set(part, supply.filter(s => accepts(s, part)).length);
-  }
-  let remaining = parts.filter(part => {
-    if (choices.get(part)) return true;
-    unplaced.push(part);
-    return false;
-  }).sort((a, b) => choices.get(a)! - choices.get(b)! || order(a, b));
+  const initial = ranked(order);
+  const unplaced = initial.unplaced;
+  let remaining = initial.remaining;
 
   // Repeated production runs on one stock can reuse the same layout for every
   // full sheet. Copy coordinates only, preserving each part's own CAD metadata.
@@ -682,12 +704,12 @@ function sheetLowerBound(job: Job): number {
   return Math.ceil((needed - EPS) / ((rect.w + job.gap) * (rect.h + job.gap)));
 }
 
-function bestOf(job: Job, strategies: Strategy[]): OptimizationResult {
-  let best = packPlan(job, strategies[0]);
+function bestOf(job: Job, strategies: Strategy[], ranked = rankParts(job)): OptimizationResult {
+  let best = packPlan(job, strategies[0], ranked);
   const lowerBound = sheetLowerBound(job);
   for (const strategy of strategies.slice(1)) {
     if (!best.unplaced.length && best.sheets.length <= lowerBound) break;
-    const result = packPlan(job, strategy);
+    const result = packPlan(job, strategy, ranked);
     if (betterPlan(result, best)) best = result;
   }
   return best;
@@ -700,17 +722,21 @@ function packBest(job: Job): OptimizationResult {
   // Alternative sort orders are cheap on normal cabinet lists. Keep large
   // production runs to the base strategies and skip exponential search.
   if (job.parts.length <= 250) strategies.push('long-edge', 'short-edge', 'max-local');
-  const best = improveBySearch(job, bestOf(job, strategies), 75);
+  const ranked = rankParts(job);
+  const best = improveBySearch(job, bestOf(job, strategies, ranked), 75);
   // Keep the incumbent on ties. Compare complete plans lexicographically so
   // higher utilization alone cannot justify bigger stock at the same count.
   // Bound the extra six MaxRects attempts per sheet to normal-sized jobs.
   if (job.parts.length > 128 || job.supply.length > 8 || best.sheets.length === 0 ||
       (job.supply.length === 1 && !best.unplaced.length && best.sheets.length <= sheetLowerBound(job))) return best;
-  const candidate = packPlan(job, 'dense');
+  const candidate = packPlan(job, 'dense', ranked);
   const a = calculateStats(candidate);
   const b = calculateStats(best);
-  const diff = a.unplaced - b.unplaced || a.sheets - b.sheets || a.total - b.total;
-  return diff < 0 || (diff === 0 && a.used > b.used + EPS) ? candidate : best;
+  const diff = a.unplaced - b.unplaced || a.sheets - b.sheets;
+  if (diff !== 0) return diff < 0 ? candidate : best;
+  // Reordering identical metric stock can change the last few decimal places.
+  if (Math.abs(a.total - b.total) > EPS) return a.total < b.total ? candidate : best;
+  return a.used > b.used + EPS ? candidate : best;
 }
 
 interface Group {

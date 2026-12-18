@@ -51,6 +51,24 @@ function constrainedJobs(): Job[] {
   });
 }
 
+// Generate in millimetres, including real-world offcuts and repeated pieces,
+// then convert to the layout engine's units exactly as the UI does.
+function metricJobs(): Job[] {
+  const inch = (mm: number) => mm / 25.4;
+  return Array.from({ length: 2000 }, (_, i) => {
+    const stock = Array.from({ length: 1 + i % 4 }, (_, id) => ({
+      ...standard, id, name: 'Stock ' + id, qty: id ? 1 + random(5) : 3 + random(9),
+      w: inch(id ? 300 + random(1200) : 1220), l: inch(id ? 600 + random(2000) : 2440),
+      t: inch(18),
+    }));
+    const pieces = Array.from({ length: 16 + random(16) }, (_, id) => ({
+      ...part, id, label: 'Cut ' + id, w: inch(50 + random(660)), l: inch(80 + random(1490)),
+      qty: 1 + random(3), t: inch(18),
+    }));
+    return [stock, pieces, inch([0, 1.8, 2.4, 3.2][random(4)]), 0, [], [], inch(random(23))];
+  });
+}
+
 function fixtures(): Job[] {
   const sampleJobs = demoLists.map((list): Job => {
     const d = list.units === 'mm' ? 25.4 : 1;
@@ -201,7 +219,8 @@ async function run() {
     const worse = compare('Standard stock', originalJobs([standard]), baseline, legacy)
       + compare('Mixed stock', originalJobs(mixed), baseline, legacy)
       + compare('Limited inventory', constrainedJobs(), baseline)
-      + compare('Samples and edge cases', fixtures(), baseline);
+      + compare('Samples and edge cases', fixtures(), baseline)
+      + (process.argv.includes('--extended') ? compare('Metric stock and offcuts', metricJobs(), baseline) : 0);
     console.log('Median milliseconds for 1,200 squares', {
       ...(legacy && { historical: repeated(legacy) }), release: repeated(baseline), candidate: repeated(optimizeCutsBest),
     });
